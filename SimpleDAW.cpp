@@ -2044,7 +2044,7 @@ public:
         for (auto& s : strips)
             s->setBounds (left.removeFromTop (TimelineComponent::kLaneH));
         timelineViewport.setBounds (area);
-        timeline.setSize (juce::jmax (timelineViewport.getViewWidth(), timeline.getWidth()),
+        timeline.setSize (juce::jmax (timelineViewport.getWidth(), timeline.getWidth()),
                           getHeight());
         timeline.updateSize();
     }
@@ -2053,6 +2053,7 @@ public:
     {
         return TimelineComponent::kRulerH + (int) tracks.size() * TimelineComponent::kLaneH;
     }
+
 
     // Drops on the track headers (or the empty area below the lanes) go to
     // the timeline too. The timeline alone only covers the lanes.
@@ -2232,8 +2233,12 @@ public:
             browser.setBounds (area.removeFromRight (220));
         tracksViewport.setBounds (area);
         // Fill the viewport height: no empty light area below the lanes.
-        tracksArea.setSize (tracksViewport.getViewWidth(),
-                            juce::jmax (tracksArea.totalHeight(), tracksViewport.getViewHeight()));
+        // NOTE: size from the viewport's own bounds, never getViewWidth() /
+        // getViewHeight() — those return the visible area of the child, which
+        // is clamped to the child's current size, so a zero-size child locks
+        // itself at zero width forever (the v2.2 blank-timeline bug).
+        tracksArea.setSize (tracksViewport.getWidth(),
+                            juce::jmax (tracksArea.totalHeight(), tracksViewport.getHeight()));
     }
 
     void buttonClicked (juce::Button* b) override
@@ -2366,12 +2371,12 @@ class SimpleDAWApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "SimpleDAW"; }
-    const juce::String getApplicationVersion() override { return "2.1.0"; }
+    const juce::String getApplicationVersion() override { return "2.2.1"; }
     bool moreThanOneInstanceAllowed() override { return true; }
 
     void initialise (const juce::String&) override
     {
-        mainWindow = std::make_unique<MainWindow> (getApplicationName());
+        mainWindow = std::make_unique<MainWindow> (getApplicationName() + " v" + getApplicationVersion());
     }
     void shutdown() override { mainWindow = nullptr; }
     void systemRequestedQuit() override { quit(); }

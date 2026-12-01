@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(SimpleDAW VERSION 1.0.0)
+project(SimpleDAW VERSION 2.0.0)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -15,7 +15,7 @@ FetchContent_MakeAvailable(JUCE)
 
 juce_add_gui_app(SimpleDAW
     PRODUCT_NAME "SimpleDAW"
-    VERSION 1.0.0
+    VERSION 2.0.0
     COMPANY_NAME "j5002")
 
 juce_generate_juce_header(SimpleDAW)
@@ -35,6 +35,7 @@ target_link_libraries(SimpleDAW PRIVATE
     juce::juce_audio_utils
     juce::juce_core
     juce::juce_data_structures
+    juce::juce_dsp
     juce::juce_events
     juce::juce_graphics
     juce::juce_gui_basics

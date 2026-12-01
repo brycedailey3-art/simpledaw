@@ -1,15 +1,17 @@
-// SimpleDAW v2 — multi-track audio editor.
-// Drag audio files from Explorer onto any track lane.
-// Chop (Split at playhead), move clips, delete clips, play/stop.
+// SimpleDAW v2.1 - multi-track audio editor.
+// Drag audio files from Explorer onto any track lane or track header.
+// Tools (top bar, Studio One style): Select (pointer), Razor (splits a clip
+// where you click), Delete. '+' adds a track at once, no dialog.
+// Chop (S key: split at playhead), move clips, delete clips, play/stop.
 // Track control strips (Studio One style): volume fader with the 3-band EQ
 // (100 Hz / 700 Hz / 10 kHz shelf) right next to it (always visible), pan,
 // mute, solo, level meter. Click a strip to select the track; double-click
 // the name to rename it. New tracks auto-name Track 1, Track 2, ...
 // X opens the channel editor (free-floating window): 3-band EQ + CLA-2A
 // style compressor (Gain + Reduction), plus a blank plugin drop area.
-// Bottom transport bar: return to zero, rewind, stop, play, fast forward,
-// loop, time display (bars.beats, click for min:sec), tempo, metronome,
-// master fader, Browser button.
+// Bottom transport bar (centred): return to zero, rewind, stop, play,
+// fast forward, loop, time display (bars.beats only), tempo, metronome,
+// master fader. Browser button stays at the right.
 // Mixer below the tracks: one channel per track (1:1), Inserts + opens a
 // searchable plugin window, Mute/Solo, fader, meter; Main master channel
 // at the right, separated by a gap; all channels route into Main.
@@ -28,13 +30,6 @@
 #include <functional>
 #include <memory>
 #include <vector>
-
-static juce::String formatTime (double seconds)
-{
-    const int mins = (int) (seconds / 60.0);
-    const double secs = seconds - mins * 60.0;
-    return juce::String::formatted ("%d:%04.1f", mins, secs);
-}
 
 static const juce::Colour kPalette[] =
 {
@@ -661,6 +656,15 @@ public:
     int totalHeight() const { return kRulerH + (int) tracks.size() * kLaneH; }
     void setOnTrackSelect (std::function<void (int)> cb) { onTrackSelect = std::move (cb); }
 
+    enum class Tool { Select, Razor };
+    void setTool (Tool t)
+    {
+        activeTool = t;
+        setMouseCursor (t == Tool::Razor ? juce::MouseCursor::CrosshairCursor
+                                        : juce::MouseCursor::NormalCursor);
+        repaint();
+    }
+
     void setPixelsPerSecond (double v)
     {
         pxPerSec = juce::jlimit (10.0, 600.0, v);
@@ -787,6 +791,11 @@ public:
         if (e.y < kRulerH) { rulerMouseDown (e); return; }
         const int ti = trackAtY (e.y);
         if (ti >= 0 && onTrackSelect != nullptr) onTrackSelect (ti);
+        if (activeTool == Tool::Razor)
+        {
+            if (ti >= 0) splitClipAt (ti, xToSeconds (e.x));
+            return;
+        }
         Clip* hit = clipAt (e.x, e.y);
         if (hit != nullptr)
         {
@@ -1000,6 +1009,8 @@ public:
         juce::AudioFormatManager fm;
         fm.registerBasicFormats();
         double placeAt = atSeconds;
+        int firstClipId = -1;
+        double firstStartSec = 0.0;
         for (const auto& f : files)
         {
             juce::File file (f);
@@ -1016,6 +1027,7 @@ public:
             clip->buildPeaks();
             const double lenSec = clip->getLengthSeconds();
             clip->startSample.store ((int64_t) (placeAt * player.getRate()));
+            if (firstClipId < 0) { firstClipId = clip->id; firstStartSec = placeAt; }
             placeAt += lenSec + 0.1;
             {
                 juce::ScopedLock sl (track.clipLock);
@@ -1024,6 +1036,22 @@ public:
             updateTotalEnd();
         }
         updateSize();
+        // Select the dropped clip and scroll it into view, so a drop always
+        // shows a visible result.
+        if (firstClipId >= 0)
+        {
+            selectedId = firstClipId;
+            selectedTrack = trackIndex;
+            if (onTrackSelect != nullptr) onTrackSelect (trackIndex);
+            if (auto* vp = findParentComponentOfClass<juce::Viewport>())
+            {
+                const int x = secondsToX (firstStartSec);
+                const int viewX = vp->getViewPositionX();
+                const int viewW = vp->getViewWidth();
+                if (x < viewX || x > viewX + viewW - 100)
+                    vp->setViewPosition (juce::jmax (0, x - 40), vp->getViewPositionY());
+            }
+        }
         repaint();
     }
 
@@ -1047,22 +1075,57 @@ public:
         const int64_t cutClipSamples = (int64_t) ((ph - cs) * clip->sampleRate / rate);
         const int total = clip->buffer.getNumSamples();
         if (cutClipSamples <= 0 || cutClipSamples >= total) return;
+        splitClip (*owner, *clip, cutClipSamples, ph);
+    }
+
+    // Razor tool: split the clip under the click on the given track, at the
+    // click point (not the playhead). Stays in razor mode until Select returns.
+    void splitClipAt (int trackIndex, double seconds)
+    {
+        if (trackIndex < 0 || trackIndex >= (int) tracks.size()) return;
+        const double rate = player.getRate();
+        const int64_t cutPos = (int64_t) (seconds * rate);
+        Track* owner = nullptr;
+        Clip* clip = nullptr;
+        {
+            Track& track = *tracks[(size_t) trackIndex];
+            juce::ScopedLock sl (track.clipLock);
+            for (auto& c : track.clips)
+            {
+                const int64_t cs = c->startSample.load();
+                const int64_t ce = c->getEndSample (rate);
+                if (cutPos > cs && cutPos < ce) { owner = &track; clip = c.get(); break; }
+            }
+        }
+        if (clip == nullptr || owner == nullptr) return;
+        const int64_t cs = clip->startSample.load();
+        const int64_t cutClipSamples = (int64_t) ((cutPos - cs) * clip->sampleRate / rate);
+        const int total = clip->buffer.getNumSamples();
+        if (cutClipSamples <= 0 || cutClipSamples >= total) return;
+        splitClip (*owner, *clip, cutClipSamples, cutPos);
+    }
+
+    // Cut a clip into two at cutClipSamples (samples into the clip's buffer).
+    // The right half starts at newStartSample (player sample rate).
+    void splitClip (Track& owner, Clip& clip, int64_t cutClipSamples, int64_t newStartSample)
+    {
+        const int total = clip.buffer.getNumSamples();
         auto right = std::make_unique<Clip>();
         right->id = nextClipId++;
-        right->name = clip->name;
-        right->sampleRate = clip->sampleRate;
-        right->colour = clip->colour;
+        right->name = clip.name;
+        right->sampleRate = clip.sampleRate;
+        right->colour = clip.colour;
         const int rightLen = total - (int) cutClipSamples;
-        right->buffer.setSize (clip->buffer.getNumChannels(), rightLen);
-        for (int ch = 0; ch < clip->buffer.getNumChannels(); ++ch)
-            right->buffer.copyFrom (ch, 0, clip->buffer, ch, (int) cutClipSamples, rightLen);
-        right->startSample.store (ph);
+        right->buffer.setSize (clip.buffer.getNumChannels(), rightLen);
+        for (int ch = 0; ch < clip.buffer.getNumChannels(); ++ch)
+            right->buffer.copyFrom (ch, 0, clip.buffer, ch, (int) cutClipSamples, rightLen);
+        right->startSample.store (newStartSample);
         right->buildPeaks();
         {
-            juce::ScopedLock sl (owner->clipLock);
-            clip->buffer.setSize (clip->buffer.getNumChannels(), (int) cutClipSamples, true, false, false);
-            clip->truncatePeaks ((int) cutClipSamples, total);
-            owner->clips.push_back (std::move (right));
+            juce::ScopedLock sl (owner.clipLock);
+            clip.buffer.setSize (clip.buffer.getNumChannels(), (int) cutClipSamples, true, false, false);
+            clip.truncatePeaks ((int) cutClipSamples, total);
+            owner.clips.push_back (std::move (right));
         }
         updateTotalEnd();
         repaint();
@@ -1121,6 +1184,7 @@ private:
     double pxPerSec = 100.0;
     int selectedId = -1;
     int selectedTrack = -1;
+    Tool activeTool = Tool::Select;
     Clip* dragClip = nullptr;
     int dragStartX = 0;
     int64_t dragStartSample = 0;
@@ -1136,18 +1200,6 @@ private:
 };
 
 //==============================================================================
-// Time display label: click toggles bars.beats.ticks <-> min:sec.
-class TimeDisplayLabel : public juce::Label
-{
-public:
-    std::function<void()> onClick;
-    void mouseDown (const juce::MouseEvent& e) override
-    {
-        juce::Label::mouseDown (e);
-        if (onClick != nullptr) onClick();
-    }
-};
-
 // Tempo label: double-click to type a BPM, mouse wheel to nudge it.
 class TempoLabel : public juce::Label
 {
@@ -1176,6 +1228,99 @@ protected:
 };
 
 //==============================================================================
+// Icon button: draws its icon as vector shapes, never as font glyphs.
+// (Font glyphs for transport symbols render as boxes on some Windows PCs.)
+class IconButton : public juce::Button
+{
+public:
+    enum class Icon { Return, Rewind, Stop, Play, FastForward, Loop, Pointer, Razor };
+
+    IconButton (Icon k) : juce::Button (""), icon (k) {}
+
+    void setPlaying (bool p) { playing = p; repaint(); }
+
+    void paintButton (juce::Graphics& g, bool highlighted, bool down) override
+    {
+        auto bounds = getLocalBounds().toFloat();
+        juce::Colour bg;
+        if (getToggleState()) bg = juce::Colour (0xff4a90d9);
+        else if (down) bg = juce::Colour (0xff3a3f45);
+        else if (highlighted) bg = juce::Colour (0xff2f3338);
+        else bg = juce::Colour (0xff232629);
+        g.setColour (bg);
+        g.fillRoundedRectangle (bounds, 4.0f);
+        g.setColour (juce::Colour (0xff454a51));
+        g.drawRoundedRectangle (bounds.reduced (0.5f), 4.0f, 1.0f);
+        auto box = bounds.reduced (6.0f).withSizeKeepingCentre (16.0f, 16.0f);
+        g.setColour (juce::Colours::white);
+        drawIcon (g, box);
+    }
+
+private:
+    void drawIcon (juce::Graphics& g, juce::Rectangle<float> b)
+    {
+        const float cx = b.getCentreX();
+        const float cy = b.getCentreY();
+        juce::Path p;
+        switch (icon)
+        {
+            case Icon::Return:
+                g.fillRect (juce::Rectangle<float> (b.getX() + 1.0f, cy - 6.0f, 2.0f, 12.0f));
+                p.addTriangle (cx + 7.0f, cy - 6.0f, cx + 7.0f, cy + 6.0f, cx - 4.0f, cy);
+                break;
+            case Icon::Rewind:
+                p.addTriangle (cx - 1.0f, cy - 6.0f, cx - 1.0f, cy + 6.0f, cx - 8.0f, cy);
+                p.addTriangle (cx + 7.0f, cy - 6.0f, cx + 7.0f, cy + 6.0f, cx, cy);
+                break;
+            case Icon::Stop:
+                g.fillRect (b.reduced (4.0f));
+                return;
+            case Icon::Play:
+                if (playing)
+                {
+                    g.fillRect (juce::Rectangle<float> (cx - 5.0f, cy - 6.0f, 3.5f, 12.0f));
+                    g.fillRect (juce::Rectangle<float> (cx + 1.5f, cy - 6.0f, 3.5f, 12.0f));
+                    return;
+                }
+                p.addTriangle (cx - 5.0f, cy - 6.5f, cx - 5.0f, cy + 6.5f, cx + 7.0f, cy);
+                break;
+            case Icon::FastForward:
+                p.addTriangle (cx - 7.0f, cy - 6.0f, cx - 7.0f, cy + 6.0f, cx, cy);
+                p.addTriangle (cx + 1.0f, cy - 6.0f, cx + 1.0f, cy + 6.0f, cx + 8.0f, cy);
+                break;
+            case Icon::Loop:
+            {
+                juce::Path arc;
+                arc.addArc (b.getX() + 2.0f, b.getY() + 2.0f, 12.0f, 12.0f, -0.6f, 4.4f);
+                g.strokePath (arc, juce::PathStrokeType (2.0f));
+                p.addTriangle (cx + 6.0f, cy - 7.0f, cx + 1.0f, cy - 6.0f, cx + 5.0f, cy - 1.0f);
+                break;
+            }
+            case Icon::Pointer:
+                p.startNewSubPath (b.getX() + 2.0f, b.getY() + 1.0f);
+                p.lineTo (b.getX() + 2.0f, b.getY() + 13.0f);
+                p.lineTo (b.getX() + 5.5f, b.getY() + 9.5f);
+                p.lineTo (b.getX() + 7.5f, b.getY() + 14.0f);
+                p.lineTo (b.getX() + 9.5f, b.getY() + 13.0f);
+                p.lineTo (b.getX() + 7.5f, b.getY() + 8.5f);
+                p.lineTo (b.getX() + 12.0f, b.getY() + 8.5f);
+                p.closeSubPath();
+                break;
+            case Icon::Razor:
+                p.addQuadrilateral (cx + 1.0f, b.getY() + 2.0f, cx + 7.0f, b.getY() + 5.0f,
+                                    cx - 2.0f, b.getY() + 14.0f, cx - 7.0f, b.getY() + 11.0f);
+                break;
+        }
+        g.fillPath (p);
+    }
+
+    Icon icon;
+    bool playing = false;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (IconButton)
+};
+
+//==============================================================================
 // Bottom transport bar, Studio One style.
 class TransportBarComponent : public juce::Component,
                               public juce::Button::Listener,
@@ -1188,26 +1333,25 @@ public:
     TransportBarComponent (ClipPlayer& p, GlobalState& g, std::function<void()> onBrowser)
         : player (p), state (g), onBrowserToggle (std::move (onBrowser))
     {
-        addTransportButton (returnButton, "|◄");
-        addTransportButton (rewindButton, "◄◄");
-        addTransportButton (stopButton, "■");
-        addTransportButton (playButton, "▶");
-        addTransportButton (fastForwardButton, "►►");
-        addTransportButton (loopButton, "↻", true);
+        addIconButton (returnButton);
+        addIconButton (rewindButton);
+        addIconButton (stopButton);
+        addIconButton (playButton);
+        addIconButton (fastForwardButton);
+        loopButton.setClickingTogglesState (true);
+        addIconButton (loopButton);
         addTransportButton (metronomeButton, "Click", true);
 
         // Hold to scrub: one bar per repeat while held.
         rewindButton.setRepeatSpeed (120, 350, 120);
         fastForwardButton.setRepeatSpeed (120, 350, 120);
 
-        loopButton.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xff4a90d9));
         metronomeButton.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xff4a90d9));
 
         timeDisplay.setFont (juce::Font (20.0f, juce::Font::bold));
         timeDisplay.setJustificationType (juce::Justification::centred);
         timeDisplay.setColour (juce::Label::backgroundColourId, juce::Colour (0xff14161a));
         timeDisplay.setColour (juce::Label::textColourId, juce::Colours::white);
-        timeDisplay.onClick = [this] { showBars = ! showBars; };
         addAndMakeVisible (timeDisplay);
 
         tempoCaption.setText ("Tempo", juce::dontSendNotification);
@@ -1252,7 +1396,12 @@ public:
     void resized() override
     {
         auto area = getLocalBounds().reduced (4);
-        auto btn = [&] (juce::TextButton& b, int w) { b.setBounds (area.removeFromLeft (w).reduced (2)); };
+        browserButton.setBounds (area.removeFromRight (84).reduced (2));
+        // Centre the transport group; the Browser button stays at the right.
+        const int groupW = 44 + 44 + 44 + 48 + 44 + 48 + 56 + 180 + 84 + 140;
+        auto group = area.withWidth (juce::jmin (groupW, area.getWidth()));
+        group.setX (area.getX() + (area.getWidth() - group.getWidth()) / 2);
+        auto btn = [&] (juce::Button& b, int w) { b.setBounds (group.removeFromLeft (w).reduced (2)); };
         btn (returnButton, 44);
         btn (rewindButton, 44);
         btn (stopButton, 44);
@@ -1260,14 +1409,13 @@ public:
         btn (fastForwardButton, 44);
         btn (loopButton, 48);
         btn (metronomeButton, 56);
-        timeDisplay.setBounds (area.removeFromLeft (180).reduced (2));
-        auto tempoCol = area.removeFromLeft (84);
+        timeDisplay.setBounds (group.removeFromLeft (180).reduced (2));
+        auto tempoCol = group.removeFromLeft (84);
         tempoCaption.setBounds (tempoCol.removeFromTop (14));
         tempoLabel.setBounds (tempoCol);
-        auto masterCol = area.removeFromLeft (140);
+        auto masterCol = group.removeFromLeft (140);
         masterCaption.setBounds (masterCol.removeFromTop (14));
         masterSlider.setBounds (masterCol);
-        browserButton.setBounds (area.removeFromRight (84).reduced (2));
     }
 
     void buttonClicked (juce::Button* b) override
@@ -1303,25 +1451,18 @@ public:
         loopButton.setToggleState (state.loopEnabled.load(), juce::dontSendNotification);
         metronomeButton.setToggleState (state.metronomeEnabled.load(), juce::dontSendNotification);
         masterSlider.setValue (state.masterVolume.load() * 100.0, juce::dontSendNotification);
-        playButton.setButtonText (player.isPlaying() ? "II" : "▶");
+        playButton.setPlaying (player.isPlaying());
         const double pos = player.getPositionSeconds();
-        if (showBars)
-        {
-            const double bpm = state.tempoBpm.load();
-            const double beatSec = 60.0 / bpm;
-            const double barSec = beatSec * 4.0;
-            const int bar = (int) (pos / barSec) + 1;
-            const double inBar = pos - (bar - 1) * barSec;
-            const int beat = (int) (inBar / beatSec) + 1;
-            const double inBeat = inBar - (beat - 1) * beatSec;
-            const int ticks = (int) (inBeat / beatSec * 480.0);
-            timeDisplay.setText (juce::String (bar) + "." + juce::String (beat) + "."
-                                 + juce::String (ticks).paddedLeft ('0', 3), juce::dontSendNotification);
-        }
-        else
-        {
-            timeDisplay.setText (formatTime (pos), juce::dontSendNotification);
-        }
+        const double bpm = state.tempoBpm.load();
+        const double beatSec = 60.0 / bpm;
+        const double barSec = beatSec * 4.0;
+        const int bar = (int) (pos / barSec) + 1;
+        const double inBar = pos - (bar - 1) * barSec;
+        const int beat = (int) (inBar / beatSec) + 1;
+        const double inBeat = inBar - (beat - 1) * beatSec;
+        const int ticks = (int) (inBeat / beatSec * 480.0);
+        timeDisplay.setText (juce::String (bar) + "." + juce::String (beat) + "."
+                             + juce::String (ticks).paddedLeft ('0', 3), juce::dontSendNotification);
     }
 
 private:
@@ -1333,15 +1474,25 @@ private:
         addAndMakeVisible (b);
     }
 
+    void addIconButton (IconButton& b)
+    {
+        b.addListener (this);
+        addAndMakeVisible (b);
+    }
+
     ClipPlayer& player;
     GlobalState& state;
-    juce::TextButton returnButton, rewindButton, stopButton, playButton,
-                    fastForwardButton, loopButton, metronomeButton, browserButton;
-    TimeDisplayLabel timeDisplay;
+    IconButton returnButton { IconButton::Icon::Return };
+    IconButton rewindButton { IconButton::Icon::Rewind };
+    IconButton stopButton { IconButton::Icon::Stop };
+    IconButton playButton { IconButton::Icon::Play };
+    IconButton fastForwardButton { IconButton::Icon::FastForward };
+    IconButton loopButton { IconButton::Icon::Loop };
+    juce::TextButton metronomeButton, browserButton;
+    juce::Label timeDisplay;
     juce::Label tempoCaption, masterCaption;
     TempoLabel tempoLabel;
     juce::Slider masterSlider;
-    bool showBars = true;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (TransportBarComponent)
 };
@@ -1479,7 +1630,7 @@ class ChannelEditorWindow : public juce::DocumentWindow
 {
 public:
     ChannelEditorWindow (TrackState& s, const juce::String& trackName)
-        : DocumentWindow (trackName + " — Channel Editor", juce::Colour (0xff232629), DocumentWindow::allButtons)
+        : DocumentWindow (trackName + " - Channel Editor", juce::Colour (0xff232629), DocumentWindow::allButtons)
     {
         setContentOwned (new ChannelEditorComponent (s), true);
         setResizable (true, true);
@@ -1488,7 +1639,7 @@ public:
     }
     void setTrack (TrackState& s, const juce::String& trackName)
     {
-        setName (trackName + " — Channel Editor");
+        setName (trackName + " - Channel Editor");
         if (auto* c = dynamic_cast<ChannelEditorComponent*> (getContentComponent()))
             c->setTrack (s);
     }
@@ -1507,7 +1658,7 @@ public:
     {
         searchBox.setTextToShowWhenEmpty ("Search plugins...", juce::Colours::grey);
         addAndMakeVisible (searchBox);
-        emptyLabel.setText ("No plugins yet — the FX browser is empty.", juce::dontSendNotification);
+        emptyLabel.setText ("No plugins yet - the FX browser is empty.", juce::dontSendNotification);
         emptyLabel.setJustificationType (juce::Justification::centred);
         emptyLabel.setColour (juce::Label::textColourId, juce::Colours::grey);
         addAndMakeVisible (emptyLabel);
@@ -1768,9 +1919,9 @@ private:
     void updatePage()
     {
         static const char* pages[] = {
-            "FX — imported plugins will appear here.",
-            "Piano — VST instruments will appear here.",
-            "Folder — drum kits and imported samples will appear here."
+            "FX - imported plugins will appear here.",
+            "Piano - VST instruments will appear here.",
+            "Folder - drum kits and imported samples will appear here."
         };
         pageLabel.setText (pages[currentTab], juce::dontSendNotification);
     }
@@ -1784,7 +1935,9 @@ private:
 // Track list area: add-track '+' button on top of the strip column, one
 // TrackStrip per track, and the timeline viewport on the right.
 // Lives inside a vertical viewport in MainComponent.
-class TracksAreaComponent : public juce::Component, public juce::Button::Listener
+class TracksAreaComponent : public juce::Component,
+                            public juce::Button::Listener,
+                            public juce::FileDragAndDropTarget
 {
 public:
     std::function<void()> onAddTrack;
@@ -1856,6 +2009,24 @@ public:
         return TimelineComponent::kRulerH + (int) tracks.size() * TimelineComponent::kLaneH;
     }
 
+    // Drops on the track headers (or the empty area below the lanes) go to
+    // the timeline too. The timeline alone only covers the lanes.
+    bool isInterestedInFileDrag (const juce::StringArray&) override { return true; }
+    void filesDropped (const juce::StringArray& files, int x, int y) override
+    {
+        if (x < timelineViewport.getX())
+        {
+            // Over a track header strip: load onto that strip's track, at 0.
+            const int ti = juce::jlimit (0, juce::jmax (0, (int) tracks.size() - 1),
+                                         (y - TimelineComponent::kRulerH) / TimelineComponent::kLaneH);
+            timeline.loadFiles (files, 0.0, ti);
+            return;
+        }
+        const int tx = x - timelineViewport.getX() + timelineViewport.getViewPositionX();
+        const int ty = y - timelineViewport.getY() + timelineViewport.getViewPositionY();
+        timeline.filesDropped (files, tx, ty);
+    }
+
 private:
     void buttonClicked (juce::Button* b) override
     {
@@ -1884,12 +2055,19 @@ public:
     {
         clipPlayer.setTracks (&tracks);
         clipPlayer.setGlobalState (&globalState);
-        splitButton.setButtonText ("Split");
+        selectButton.setClickingTogglesState (true);
+        razorButton.setClickingTogglesState (true);
+        selectButton.setToggleState (true, juce::dontSendNotification);
+        selectButton.addListener (this);
+        razorButton.addListener (this);
+        addAndMakeVisible (selectButton);
+        addAndMakeVisible (razorButton);
         deleteButton.setButtonText ("Delete");
-        splitButton.addListener (this);
         deleteButton.addListener (this);
-        addAndMakeVisible (splitButton);
         addAndMakeVisible (deleteButton);
+        addTrackButton.setButtonText ("+");
+        addTrackButton.addListener (this);
+        addAndMakeVisible (addTrackButton);
         zoomLabel.setText ("Zoom", juce::dontSendNotification);
         addAndMakeVisible (zoomLabel);
         zoomSlider.setSliderStyle (juce::Slider::LinearHorizontal);
@@ -1978,26 +2156,41 @@ public:
         channelEditor->toFront (true);
     }
 
+    void paint (juce::Graphics& g) override { g.fillAll (juce::Colour (0xff1a1d21)); }
+
     void resized() override
     {
         auto area = getLocalBounds();
         auto top = area.removeFromTop (44);
-        splitButton.setBounds (top.removeFromLeft (70).reduced (4));
+        selectButton.setBounds (top.removeFromLeft (44).reduced (4));
+        razorButton.setBounds (top.removeFromLeft (44).reduced (4));
         deleteButton.setBounds (top.removeFromLeft (80).reduced (4));
         zoomLabel.setBounds (top.removeFromLeft (45).reduced (4));
         zoomSlider.setBounds (top.removeFromLeft (160).reduced (4));
+        addTrackButton.setBounds (top.removeFromLeft (44).reduced (4));
         transport.setBounds (area.removeFromBottom (64));
         mixer.setBounds (area.removeFromBottom (170));
         if (browserOpen)
             browser.setBounds (area.removeFromRight (220));
         tracksViewport.setBounds (area);
-        tracksArea.setSize (tracksViewport.getViewWidth(), tracksArea.totalHeight());
+        // Fill the viewport height: no empty light area below the lanes.
+        tracksArea.setSize (tracksViewport.getViewWidth(),
+                            juce::jmax (tracksArea.totalHeight(), tracksViewport.getViewHeight()));
     }
 
     void buttonClicked (juce::Button* b) override
     {
-        if (b == &splitButton) timeline.splitSelectedAtPlayhead();
+        if (b == &selectButton) setTool (TimelineComponent::Tool::Select);
+        else if (b == &razorButton) setTool (TimelineComponent::Tool::Razor);
+        else if (b == &addTrackButton) addTrack();
         else if (b == &deleteButton) timeline.deleteSelected();
+    }
+
+    void setTool (TimelineComponent::Tool t)
+    {
+        timeline.setTool (t);
+        selectButton.setToggleState (t == TimelineComponent::Tool::Select, juce::dontSendNotification);
+        razorButton.setToggleState (t == TimelineComponent::Tool::Razor, juce::dontSendNotification);
     }
 
     void sliderValueChanged (juce::Slider* s) override
@@ -2075,7 +2268,9 @@ private:
     MixerComponent mixer;
     BrowserComponent browser;
     juce::Viewport tracksViewport;
-    juce::TextButton splitButton, deleteButton;
+    IconButton selectButton { IconButton::Icon::Pointer };
+    IconButton razorButton { IconButton::Icon::Razor };
+    juce::TextButton deleteButton, addTrackButton;
     juce::Label zoomLabel;
     juce::Slider zoomSlider;
     int selectedTrack = 0;
@@ -2113,7 +2308,7 @@ class SimpleDAWApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "SimpleDAW"; }
-    const juce::String getApplicationVersion() override { return "2.0.0"; }
+    const juce::String getApplicationVersion() override { return "2.1.0"; }
     bool moreThanOneInstanceAllowed() override { return true; }
 
     void initialise (const juce::String&) override

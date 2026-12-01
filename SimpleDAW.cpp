@@ -561,7 +561,7 @@ public:
 
     void paint (juce::Graphics& g) override
     {
-        g.fillAll (juce::Colour (0xff2b2e33));
+        g.fillAll (juce::Colour (0xff363a40));
         g.setColour (selected ? juce::Colour (0xff4a90d9) : juce::Colour (0xff454a51));
         g.drawRect (getLocalBounds(), selected ? 2 : 1);
     }
@@ -690,6 +690,8 @@ public:
         const double barSec = beatSec * 4.0;
         g.setColour (juce::Colour (0xff2a2e33));
         g.fillRect (0, 0, getWidth(), kRulerH);
+        g.setColour (juce::Colour (0xff454a51));
+        g.fillRect (0, kRulerH - 1, getWidth(), 1);
         // Loop brace in the ruler: gray line joining the two locators.
         const double ls = global.loopStartSec.load();
         const double le = global.loopEndSec.load();
@@ -706,6 +708,9 @@ public:
             g.fillPath (triL);
             g.fillPath (triR);
         }
+        // Studio One style ruler: every beat labeled bar.beat (1, 1.2, 1.3,
+        // 1.4, 2, ...). Beat labels hide when zoomed too far out to fit them.
+        const bool showBeatLabels = beatSec * pxPerSec >= 26.0;
         g.setColour (juce::Colours::lightgrey);
         g.setFont (11.0f);
         for (int bar = 1; ; ++bar)
@@ -713,13 +718,16 @@ public:
             const double s = (bar - 1) * barSec;
             const int x = secondsToX (s);
             if (x > getWidth()) break;
-            g.drawLine ((float) x, 14.0f, (float) x, 28.0f, 1.0f);
-            g.drawText (juce::String (bar), x + 3, 14, 40, 14, juce::Justification::left, false);
+            g.drawLine ((float) x, 12.0f, (float) x, 28.0f, 1.0f);
+            g.drawText (juce::String (bar), x + 3, 12, 40, 14, juce::Justification::left, false);
             for (int b = 1; b < 4; ++b)
             {
                 const int bx = secondsToX (s + b * beatSec);
                 if (bx > getWidth()) break;
-                g.drawLine ((float) bx, 22.0f, (float) bx, 28.0f, 1.0f);
+                g.drawLine ((float) bx, 20.0f, (float) bx, 28.0f, 1.0f);
+                if (showBeatLabels)
+                    g.drawText (juce::String (bar) + "." + juce::String (b + 1),
+                                bx + 3, 12, 40, 14, juce::Justification::left, false);
             }
         }
         // One lane per track.
@@ -738,8 +746,45 @@ public:
                 g.setColour (juce::Colour (0x1a7fb3d5));
                 g.fillRect (x1, laneY, juce::jmax (0, x2 - x1), kLaneH);
             }
+            // Vertical gridlines, Studio One style: bright bar lines, dim beat
+            // lines, full lane height. Clips draw on top of them.
+            for (int bar = 1; ; ++bar)
+            {
+                const double s = (bar - 1) * barSec;
+                const int x = secondsToX (s);
+                if (x > getWidth()) break;
+                g.setColour (juce::Colour (0xff4a5058));
+                g.drawLine ((float) x, (float) laneY, (float) x, (float) (laneY + kLaneH), 1.0f);
+                for (int b = 1; b < 4; ++b)
+                {
+                    const int bx = secondsToX (s + b * beatSec);
+                    if (bx > getWidth()) break;
+                    g.setColour (juce::Colour (0xff2c3036));
+                    g.drawLine ((float) bx, (float) laneY, (float) bx, (float) (laneY + kLaneH), 1.0f);
+                }
+            }
             juce::ScopedLock sl (tracks[(size_t) i]->clipLock);
             for (auto& c : tracks[(size_t) i]->clips) drawClip (g, *c, laneY, kLaneH);
+        }
+        // Gridlines continue through the empty area below the last lane.
+        const int lanesBottom = kRulerH + (int) tracks.size() * kLaneH;
+        if (getHeight() > lanesBottom)
+        {
+            for (int bar = 1; ; ++bar)
+            {
+                const double s = (bar - 1) * barSec;
+                const int x = secondsToX (s);
+                if (x > getWidth()) break;
+                g.setColour (juce::Colour (0xff4a5058));
+                g.drawLine ((float) x, (float) lanesBottom, (float) x, (float) getHeight(), 1.0f);
+                for (int b = 1; b < 4; ++b)
+                {
+                    const int bx = secondsToX (s + b * beatSec);
+                    if (bx > getWidth()) break;
+                    g.setColour (juce::Colour (0xff2c3036));
+                    g.drawLine ((float) bx, (float) lanesBottom, (float) bx, (float) getHeight(), 1.0f);
+                }
+            }
         }
         // playhead
         const int px = secondsToX (player.getPositionSeconds());
@@ -1388,7 +1433,7 @@ public:
 
     void paint (juce::Graphics& g) override
     {
-        g.fillAll (juce::Colour (0xff232629));
+        g.fillAll (juce::Colour (0xff22252a));
         g.setColour (juce::Colour (0xff454a51));
         g.drawLine (0.0f, 0.0f, (float) getWidth(), 0.0f, 1.0f);
     }
@@ -1884,7 +1929,7 @@ public:
     }
     void paint (juce::Graphics& g) override
     {
-        g.fillAll (juce::Colour (0xff232629));
+        g.fillAll (juce::Colour (0xff25282d));
         g.setColour (juce::Colour (0xff454a51));
         g.drawLine (0.0f, 0.0f, 0.0f, (float) getHeight(), 1.0f);
     }
@@ -2111,6 +2156,11 @@ public:
         mixer.rebuild();
         selectTrack ((int) tracks.size() - 1);
         resized();
+        // Scroll the new lane into view so the track you just added is visible.
+        const int laneTop = TimelineComponent::laneYForTrack ((int) tracks.size() - 1);
+        if (laneTop >= 0)
+            tracksViewport.setViewPosition (tracksViewport.getViewPositionX(),
+                                            juce::jmax (0, laneTop - TimelineComponent::kRulerH));
     }
 
     juce::String nextTrackName()
@@ -2156,7 +2206,15 @@ public:
         channelEditor->toFront (true);
     }
 
-    void paint (juce::Graphics& g) override { g.fillAll (juce::Colour (0xff1a1d21)); }
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (juce::Colour (0xff14161a));
+        // Top toolbar: its own shade, split from the arrange area below.
+        g.setColour (juce::Colour (0xff22252a));
+        g.fillRect (0, 0, getWidth(), 44);
+        g.setColour (juce::Colour (0xff34383e));
+        g.fillRect (0, 43, getWidth(), 1);
+    }
 
     void resized() override
     {

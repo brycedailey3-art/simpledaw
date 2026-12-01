@@ -1,8 +1,14 @@
-// SimpleDAW v2.3 - multi-track audio editor.
+// SimpleDAW v2.4.0 - multi-track audio editor.
 // Drag audio files from Explorer onto any track lane or track header.
 // Tools (top bar, Studio One style): Select (pointer), Razor (splits a clip
 // where you click), Delete. '+' adds a track at once, no dialog.
-// Menu bar (top): File > Export Mixdown (WAV, name + folder dialog).
+// Menu bar (top): File > New / Open / Save / Save As / Close Song /
+// Export Mixdown (WAV, name + folder dialog). Songs save as .sdaw files:
+// a zip with project.json + one 32-bit float WAV per clip. The start page
+// (Studio One style) lists recent songs, opens one on a click, and offers
+// to recover autosaves left by a crash. Autosave runs every 30 seconds.
+// Options > Audio Device (device, rate, buffer) + VST Locations (VST3
+// search paths, saved in the app settings, scanned for plugins).
 // Chop (S key: split at playhead), move clips, delete clips, play/stop.
 // Grid snap: cursor, razor and clip moves snap to the grid; the Snap box
 // sets the steps (1/4, 1/8, 1/16, 1/32); hold Shift while moving to turn
@@ -43,6 +49,71 @@
 #include <memory>
 #include <set>
 #include <vector>
+#include <thread>
+
+// App settings file, shared by VST locations, recent songs and the
+// known-plugin list. Lives in the OS app-data folder, survives restarts.
+static juce::PropertiesFile& getSimpleDAWSettings()
+{
+    static std::unique_ptr<juce::PropertiesFile> settings;
+    if (settings == nullptr)
+    {
+        juce::PropertiesFile::Options options;
+        options.applicationName = "SimpleDAW";
+        options.folderName = "SimpleDAW";
+        options.filenameSuffix = "settings";
+        options.osxLibrarySubFolder = "Application Support";
+        settings = std::make_unique<juce::PropertiesFile> (options);
+    }
+    return *settings;
+}
+
+// Recent songs, most recent first, max 10. Stored as ;-joined full paths.
+static juce::StringArray getRecentSongFiles()
+{
+    juce::String saved = getSimpleDAWSettings().getValue ("recentSongs");
+    return saved.isNotEmpty() ? juce::StringArray::fromTokens (saved, ";", "") : juce::StringArray();
+}
+static void addRecentSongFile (const juce::File& file)
+{
+    auto list = getRecentSongFiles();
+    list.removeString (file.getFullPathName());
+    list.insert (0, file.getFullPathName());
+    while (list.size() > 10) list.remove (list.size() - 1);
+    getSimpleDAWSettings().setValue ("recentSongs", list.joinIntoString (";"));
+    getSimpleDAWSettings().saveIfNeeded();
+}
+static void removeRecentSongFile (const juce::File& file)
+{
+    auto list = getRecentSongFiles();
+    if (! list.contains (file.getFullPathName())) return;
+    list.removeString (file.getFullPathName());
+    getSimpleDAWSettings().setValue ("recentSongs", list.joinIntoString (";"));
+    getSimpleDAWSettings().saveIfNeeded();
+}
+
+// Autosave file for a song sits next to it: Song.autosave.sdaw.
+// A song that was never saved autosaves to the Documents folder instead.
+static juce::File getAutosaveFileFor (const juce::File& projectFile)
+{
+    if (projectFile == juce::File()) return juce::File();
+    return projectFile.getSiblingFile (projectFile.getFileNameWithoutExtension() + ".autosave.sdaw");
+}
+static juce::File getUntitledAutosaveFile()
+{
+    return juce::File::getSpecialLocation (juce::File::userDocumentsDirectory)
+               .getChildFile ("SimpleDAW Autosave.sdaw");
+}
+
+static juce::String relativeDateString (const juce::Time& t)
+{
+    const auto now = juce::Time::getCurrentTime();
+    const int days = (int) ((now.toMilliseconds() - t.toMilliseconds()) / 86400000LL);
+    if (days <= 0) return "Today";
+    if (days == 1) return "Yesterday";
+    if (days < 30) return juce::String (days) + " days ago";
+    return t.formatted ("%d %b %Y");
+}
 
 static const juce::Colour kPalette[] =
 {
@@ -88,12 +159,26 @@ struct GlobalState
 // never takes a lock. Clips are immutable once published, except startSample
 // (atomic), which is all a clip move touches.
 struct Clip; // defined below
+// One VST insert slot: a plugin instance + its bypass flag + the description
+// it was created from (so save/load and undo can recreate it).
+struct InsertSlot
+{
+    std::shared_ptr<juce::AudioPluginInstance> instance;
+    juce::PluginDescription desc;
+    bool bypassed = false;
+};
 struct Track
 {
     using ClipList = std::vector<std::shared_ptr<Clip>>;
-    Track() { clips.store (std::make_shared<const ClipList>()); }
+    using InsertList = std::vector<InsertSlot>;
+    Track()
+    {
+        clips.store (std::make_shared<const ClipList>());
+        inserts.store (std::make_shared<const InsertList>());
+    }
     TrackState state;
     std::atomic<std::shared_ptr<const ClipList>> clips;
+    std::atomic<std::shared_ptr<const InsertList>> inserts;
     juce::String name;
     juce::dsp::IIR::Filter<float> eqLow[2], eqMid[2], eqHigh[2];
     double lastEqRate = -1.0;
@@ -106,6 +191,13 @@ struct Track
         auto copy = std::make_shared<ClipList> (*clips.load());
         f (*copy);
         clips.store (std::make_shared<const ClipList> (std::move (*copy)));
+    }
+    std::shared_ptr<const InsertList> loadInserts() const { return inserts.load(); }
+    template <typename F> void modifyInserts (F&& f)
+    {
+        auto copy = std::make_shared<InsertList> (*inserts.load());
+        f (*copy);
+        inserts.store (std::make_shared<const InsertList> (std::move (*copy)));
     }
 };
 
@@ -183,7 +275,19 @@ public:
         // Pre-size well past any real device block, so the callback never
         // allocates. The grow check in getNextAudioBlock stays as a safety net.
         tempBuffer.setSize (2, juce::jmax (lastBlockSize, 8192));
+        // Re-prepare every VST insert for the new device settings. The
+        // device is stopped while this runs, so no callback is live.
+        if (auto trackList = playerTracks.load())
+            for (auto& t : *trackList)
+                if (auto ins = t->loadInserts())
+                    for (auto& slot : *ins)
+                        if (slot.instance != nullptr)
+                        {
+                            slot.instance->releaseResources();
+                            slot.instance->prepareToPlay (sampleRate, lastBlockSize);
+                        }
     }
+    int getLastBlockSize() const { return lastBlockSize; }
     void releaseResources() override {}
 
     void getNextAudioBlock (const juce::AudioSourceChannelInfo& info) override
@@ -298,6 +402,24 @@ public:
 
             // CLA-2A style compressor: Reduction sets the threshold, Gain is makeup.
             applyCompressor (*t, tempBuffer, info.numSamples);
+
+            // VST inserts (pre-fader). Same lock-free snapshot pattern as
+            // clips: the UI swaps the list, the callback only loads it.
+            {
+                auto insertList = t->loadInserts();
+                if (insertList != nullptr && ! insertList->empty())
+                {
+                    juce::AudioBuffer<float> ioBuffer (tempBuffer.getArrayOfWritePointers(),
+                                                       juce::jmin (2, tempBuffer.getNumChannels()),
+                                                       0, info.numSamples);
+                    juce::MidiBuffer midi;
+                    for (auto& slot : *insertList)
+                    {
+                        if (slot.bypassed || slot.instance == nullptr) continue;
+                        slot.instance->processBlock (ioBuffer, midi);
+                    }
+                }
+            }
 
             // Track level (post-EQ/comp, pre-master)
             s.trackPeak.store (measurePeak (tempBuffer, info.numSamples));
@@ -774,6 +896,12 @@ public:
         int64_t startSample = 0;
         juce::AudioBuffer<float> buffer;
     };
+    struct InsertSnap
+    {
+        juce::PluginDescription desc;
+        bool bypassed = false;
+        juce::String stateBase64; // filled by save only, empty for undo
+    };
     struct TrackSnap
     {
         juce::String name;
@@ -781,10 +909,17 @@ public:
         float compGain = 0.0f, compReduction = 0.0f;
         bool muted = false, solo = false;
         std::vector<ClipSnap> clips;
+        std::vector<InsertSnap> inserts;
     };
     struct SongSnap { std::vector<TrackSnap> tracks; int selectedTrack = -1; };
 
-    SongSnap capture()
+    // Callbacks into MainComponent: create a plugin instance from a saved
+    // description, and retire an instance that is no longer used (freed on a
+    // delay, so the audio thread never sees a destroyed instance).
+    std::function<std::shared_ptr<juce::AudioPluginInstance> (const juce::PluginDescription&, const juce::String&)> onCreatePluginInstance;
+    std::function<void (std::shared_ptr<juce::AudioPluginInstance>)> onRetirePluginInstance;
+
+    SongSnap capture (bool withPluginState = false)
     {
         SongSnap s;
         s.selectedTrack = selectedTrack;
@@ -805,6 +940,25 @@ public:
                 cs.buffer.makeCopyOf (c->buffer);
                 ts.clips.push_back (std::move (cs));
             }
+            // Inserts: descriptions + bypass always; live plugin state only
+            // for save (state blobs are too heavy for every undo push).
+            if (auto ins = t->loadInserts())
+            {
+                for (auto& slot : *ins)
+                {
+                    InsertSnap isn;
+                    isn.desc = slot.desc;
+                    isn.bypassed = slot.bypassed;
+                    if (withPluginState && slot.instance != nullptr)
+                    {
+                        juce::MemoryBlock state;
+                        slot.instance->getStateInformation (state);
+                        if (state.getSize() > 0)
+                            isn.stateBase64 = juce::Base64::toBase64 (state.getData(), (int) state.getSize());
+                    }
+                    ts.inserts.push_back (std::move (isn));
+                }
+            }
             s.tracks.push_back (std::move (ts));
         }
         return s;
@@ -812,9 +966,17 @@ public:
     void restore (const SongSnap& s)
     {
         player.stop();
+        // Keep the old insert lists alive, matched by track index. An
+        // instance whose description still matches is reused, so undo keeps
+        // live plugin state and load reuses matching plugins instead of
+        // recreating them. Anything not reused is retired on a delay.
+        std::vector<Track::InsertList> oldInserts;
+        for (auto& t : tracks)
+            if (auto ins = t->loadInserts()) oldInserts.push_back (*ins);
         tracks.clear();
-        for (auto& ts : s.tracks)
+        for (size_t ti = 0; ti < s.tracks.size(); ++ti)
         {
+            auto& ts = s.tracks[ti];
             auto t = std::make_shared<Track>();
             t->name = ts.name;
             t->state.volume.store (ts.volume); t->state.pan.store (ts.pan);
@@ -833,8 +995,49 @@ public:
                 list.push_back (std::move (c));
             }
             t->clips.store (std::make_shared<const Track::ClipList> (std::move (list)));
+            Track::InsertList newInserts;
+            std::vector<bool> oldReused;
+            if (ti < oldInserts.size()) oldReused.assign (oldInserts[ti].size(), false);
+            for (size_t ii = 0; ii < ts.inserts.size(); ++ii)
+            {
+                InsertSlot slot;
+                slot.desc = ts.inserts[ii].desc;
+                slot.bypassed = ts.inserts[ii].bypassed;
+                if (ti < oldInserts.size() && ii < oldInserts[ti].size()
+                    && oldInserts[ti][ii].instance != nullptr
+                    && oldInserts[ti][ii].desc.fileOrIdentifier == ts.inserts[ii].desc.fileOrIdentifier
+                    && oldInserts[ti][ii].desc.uniqueId == ts.inserts[ii].desc.uniqueId)
+                {
+                    slot.instance = oldInserts[ti][ii].instance;
+                    oldReused[ii] = true;
+                    if (ts.inserts[ii].stateBase64.isNotEmpty())
+                    {
+                        juce::MemoryBlock state;
+                        juce::MemoryOutputStream out (state, false);
+                        if (juce::Base64::convertFromBase64 (out, ts.inserts[ii].stateBase64))
+                        {
+                            out.flush();
+                            slot.instance->setStateInformation (state.getData(), (int) state.getSize());
+                        }
+                    }
+                }
+                else if (onCreatePluginInstance != nullptr)
+                {
+                    slot.instance = onCreatePluginInstance (ts.inserts[ii].desc, ts.inserts[ii].stateBase64);
+                }
+                newInserts.push_back (std::move (slot));
+            }
+            if (ti < oldInserts.size())
+                for (size_t oi = 0; oi < oldInserts[ti].size(); ++oi)
+                    if (! oldReused[oi] && onRetirePluginInstance != nullptr)
+                        onRetirePluginInstance (oldInserts[ti][oi].instance);
+            t->inserts.store (std::make_shared<const Track::InsertList> (std::move (newInserts)));
             tracks.push_back (std::move (t));
         }
+        for (size_t ti = s.tracks.size(); ti < oldInserts.size(); ++ti)
+            for (auto& slot : oldInserts[ti])
+                if (onRetirePluginInstance != nullptr)
+                    onRetirePluginInstance (slot.instance);
         player.publishTracks (tracks);
         nextClipId = 1;
         for (auto& t : tracks)
@@ -2314,46 +2517,281 @@ private:
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (AudioSettingsWindow)
 };
 
-// Searchable plugin window (opened by a mixer's Inserts + button).
-// The plugin list is the same as the FX browser tab: blank for now.
-class PluginSearchComponent : public juce::Component
+// VST locations: folders the future plugin scanner pulls VST3s from.
+// Paths live in the app settings file, so they survive restarts.
+// First run defaults to the standard VST3 folder for the OS.
+class VstLocationsComponent : public juce::Component,
+                              public juce::ListBoxModel,
+                              public juce::Button::Listener
 {
 public:
-    PluginSearchComponent()
+    VstLocationsComponent()
+    {
+        paths = loadPaths();
+        listBox.setModel (this);
+        listBox.setRowHeight (24);
+        addAndMakeVisible (listBox);
+        addButton.setButtonText ("Add...");
+        addButton.addListener (this);
+        addAndMakeVisible (addButton);
+        removeButton.setButtonText ("Remove");
+        removeButton.addListener (this);
+        addAndMakeVisible (removeButton);
+        hint.setText ("Folders scanned for VST3 plugins. The scanner comes later - these paths are saved now.", juce::dontSendNotification);
+        hint.setColour (juce::Label::textColourId, juce::Colours::grey);
+        addAndMakeVisible (hint);
+    }
+
+    void resized() override
+    {
+        auto area = getLocalBounds().reduced (8);
+        hint.setBounds (area.removeFromTop (20));
+        auto buttons = area.removeFromBottom (32);
+        addButton.setBounds (buttons.removeFromLeft (90));
+        buttons.removeFromLeft (8);
+        removeButton.setBounds (buttons.removeFromLeft (90));
+        listBox.setBounds (area);
+    }
+
+    int getNumRows() override { return paths.size(); }
+    void paintListBoxItem (int row, juce::Graphics& g, int w, int h, bool selected) override
+    {
+        if (selected)
+            g.fillAll (juce::Colour (0xff2a5a8a));
+        g.setColour (juce::Colours::white);
+        g.setFont (13.0f);
+        g.drawText (paths[row], 6, 0, w - 12, h, juce::Justification::centredLeft, true);
+    }
+
+    void buttonClicked (juce::Button* b) override
+    {
+        if (b == &addButton)
+        {
+            auto chooser = std::make_shared<juce::FileChooser> ("Add VST folder",
+                juce::File::getSpecialLocation (juce::File::userHomeDirectory));
+            chooser->launchAsync (juce::FileBrowserComponent::canSelectDirectories,
+                [this, chooser] (const juce::FileChooser& fc)
+                {
+                    juce::File dir = fc.getResult();
+                    if (dir == juce::File()) return;
+                    juce::String p = dir.getFullPathName();
+                    if (! paths.contains (p))
+                    {
+                        paths.add (p);
+                        savePaths();
+                        listBox.updateContent();
+                    }
+                });
+        }
+        else if (b == &removeButton)
+        {
+            int row = listBox.getSelectedRow();
+            if (row >= 0 && row < paths.size())
+            {
+                paths.remove (row);
+                savePaths();
+                listBox.updateContent();
+            }
+        }
+    }
+
+    static juce::StringArray loadPaths()
+    {
+        juce::StringArray loaded;
+        juce::String saved = getSettings().getValue ("vstSearchPaths");
+        if (saved.isNotEmpty())
+            loaded = juce::StringArray::fromTokens (saved, ";", "");
+        if (loaded.isEmpty())
+            loaded.add (defaultVstPath());
+        return loaded;
+    }
+
+    static juce::String defaultVstPath()
+    {
+    #if JUCE_WINDOWS
+        return "C:\\Program Files\\Common Files\\VST3";
+    #else
+        return juce::File::getSpecialLocation (juce::File::userHomeDirectory).getChildFile (".vst3").getFullPathName();
+    #endif
+    }
+
+private:
+    static juce::PropertiesFile& getSettings() { return getSimpleDAWSettings(); }
+
+    void savePaths()
+    {
+        getSettings().setValue ("vstSearchPaths", paths.joinIntoString (";"));
+        getSettings().saveIfNeeded();
+    }
+
+    juce::StringArray paths;
+    juce::ListBox listBox;
+    juce::TextButton addButton, removeButton;
+    juce::Label hint;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (VstLocationsComponent)
+};
+
+class VstLocationsWindow : public juce::DocumentWindow
+{
+public:
+    VstLocationsWindow()
+        : DocumentWindow ("VST Locations", juce::Colour (0xff232629), DocumentWindow::allButtons)
+    {
+        setContentOwned (new VstLocationsComponent(), true);
+        setResizable (true, true);
+        centreWithSize (520, 320);
+        setVisible (true);
+    }
+    void closeButtonPressed() override { setVisible (false); }
+
+private:
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (VstLocationsWindow)
+};
+
+// Searchable plugin window (opened by a mixer's Inserts + button).
+// Lists the scanned VST3 effects (instruments are not inserts in v1).
+// Double-click a plugin to add it to the track. Scan VSTs rescans the
+// VST Locations folders (default: the standard VST3 folder).
+class PluginSearchComponent : public juce::Component,
+                              public juce::ListBoxModel,
+                              public juce::TextEditor::Listener,
+                              public juce::Button::Listener
+{
+public:
+    PluginSearchComponent (juce::KnownPluginList& list,
+                           std::function<void (const juce::PluginDescription&)> onChosen,
+                           std::function<void()> onScan)
+        : knownList (list), onPluginChosen (std::move (onChosen)), onRequestScan (std::move (onScan))
     {
         searchBox.setTextToShowWhenEmpty ("Search plugins...", juce::Colours::grey);
+        searchBox.addListener (this);
         addAndMakeVisible (searchBox);
-        emptyLabel.setText ("No plugins yet - the FX browser is empty.", juce::dontSendNotification);
-        emptyLabel.setJustificationType (juce::Justification::centred);
-        emptyLabel.setColour (juce::Label::textColourId, juce::Colours::grey);
-        addAndMakeVisible (emptyLabel);
+        scanButton.setButtonText ("Scan VSTs");
+        scanButton.addListener (this);
+        addAndMakeVisible (scanButton);
+        statusLabel.setColour (juce::Label::textColourId, juce::Colours::grey);
+        addAndMakeVisible (statusLabel);
+        pluginList.setModel (this);
+        pluginList.setRowHeight (22);
+        addAndMakeVisible (pluginList);
+        refreshList();
+    }
+    void setScanState (bool scanning, const juce::String& status)
+    {
+        isScanning = scanning;
+        statusLabel.setText (status, juce::dontSendNotification);
+        scanButton.setEnabled (! scanning);
+        if (! scanning) refreshList();
+    }
+    void refreshList()
+    {
+        if (isScanning) return;
+        filtered.clear();
+        const juce::String query = searchBox.getText().trim().toLowerCase();
+        for (int i = 0; i < knownList.getNumTypes(); ++i)
+        {
+            auto* desc = knownList.getType (i);
+            if (desc == nullptr || desc->isInstrument) continue; // inserts are effects only
+            if (query.isNotEmpty() && ! desc->name.toLowerCase().contains (query)) continue;
+            filtered.push_back (*desc);
+        }
+        if (filtered.empty() && knownList.getNumTypes() == 0)
+            statusLabel.setText ("No plugins found yet - press Scan VSTs.", juce::dontSendNotification);
+        else if (filtered.empty())
+            statusLabel.setText ("No plugins match that search.", juce::dontSendNotification);
+        else
+            statusLabel.setText (juce::String (filtered.size()) + " plugins", juce::dontSendNotification);
+        pluginList.updateContent();
+        pluginList.repaint();
+    }
+    int getNumRows() override { return (int) filtered.size(); }
+    void paintListBoxItem (int row, juce::Graphics& g, int w, int h, bool selected) override
+    {
+        if (row < 0 || row >= (int) filtered.size()) return;
+        if (selected) g.fillAll (juce::Colour (0xff2a5a8a));
+        g.setColour (juce::Colours::white);
+        g.setFont (13.0f);
+        g.drawText (filtered[(size_t) row].name, 8, 0, w - 16, h, juce::Justification::centredLeft, true);
+    }
+    void listBoxItemDoubleClicked (int row, const juce::MouseEvent&) override
+    {
+        if (row < 0 || row >= (int) filtered.size()) return;
+        if (onPluginChosen != nullptr) onPluginChosen (filtered[(size_t) row]);
+    }
+    void textEditorTextChanged (juce::TextEditor&) override { refreshList(); }
+    void buttonClicked (juce::Button* b) override
+    {
+        if (b == &scanButton && onRequestScan != nullptr) onRequestScan();
     }
     void resized() override
     {
         auto area = getLocalBounds().reduced (8);
-        searchBox.setBounds (area.removeFromTop (28));
-        emptyLabel.setBounds (area);
+        auto top = area.removeFromTop (28);
+        searchBox.setBounds (top.removeFromLeft (top.getWidth() - 100));
+        scanButton.setBounds (top.removeFromLeft (92).reduced (2, 0));
+        statusLabel.setBounds (area.removeFromTop (20));
+        pluginList.setBounds (area);
     }
 private:
+    juce::KnownPluginList& knownList;
+    std::function<void (const juce::PluginDescription&)> onPluginChosen;
+    std::function<void()> onRequestScan;
     juce::TextEditor searchBox;
-    juce::Label emptyLabel;
+    juce::TextButton scanButton;
+    juce::Label statusLabel;
+    juce::ListBox pluginList;
+    std::vector<juce::PluginDescription> filtered;
+    bool isScanning = false;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (PluginSearchComponent)
 };
 
 class PluginSearchWindow : public juce::DocumentWindow
 {
 public:
-    PluginSearchWindow()
-        : DocumentWindow ("Add Plugin", juce::Colour (0xff232629), DocumentWindow::allButtons)
+    PluginSearchWindow (juce::KnownPluginList& list,
+                        std::function<void (int, const juce::PluginDescription&)> onChosen,
+                        std::function<void()> onScan)
+        : DocumentWindow ("Add Plugin", juce::Colour (0xff232629), DocumentWindow::allButtons),
+          onPluginChosen (std::move (onChosen))
     {
-        setContentOwned (new PluginSearchComponent(), true);
+        content = new PluginSearchComponent (list,
+            [this] (const juce::PluginDescription& d)
+            {
+                if (onPluginChosen != nullptr) onPluginChosen (targetTrack, d);
+            }, std::move (onScan));
+        setContentOwned (content, true);
         setResizable (true, true);
-        centreWithSize (360, 240);
+        centreWithSize (420, 320);
+        setVisible (true);
+    }
+    void setTargetTrack (int ti) { targetTrack = ti; }
+    void setScanState (bool scanning, const juce::String& status) { if (content != nullptr) content->setScanState (scanning, status); }
+    void refreshList() { if (content != nullptr) content->refreshList(); }
+    void closeButtonPressed() override { setVisible (false); }
+private:
+    PluginSearchComponent* content = nullptr;
+    std::function<void (int, const juce::PluginDescription&)> onPluginChosen;
+    int targetTrack = -1;
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (PluginSearchWindow)
+};
+
+// One plugin editor window. Closing it hides it; the plugin keeps running
+// and reopening it brings the same window back.
+class PluginEditorWindow : public juce::DocumentWindow
+{
+public:
+    PluginEditorWindow (const juce::String& name, juce::AudioProcessorEditor* editor)
+        : DocumentWindow (name, juce::Colour (0xff232629), juce::DocumentWindow::closeButton)
+    {
+        setContentOwned (editor, true);
+        setResizable (true, true);
+        centreWithSize (editor->getWidth(), editor->getHeight());
         setVisible (true);
     }
     void closeButtonPressed() override { setVisible (false); }
 private:
-    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (PluginSearchWindow)
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (PluginEditorWindow)
 };
 
 //==============================================================================
@@ -2365,6 +2803,50 @@ class MixerStripComponent : public juce::Component,
 {
 public:
     std::function<void()> onAddPlugin;
+    std::function<void (int)> onOpenInsert;
+    std::function<void (int)> onRemoveInsert;
+    std::function<void (int)> onToggleInsertBypass;
+
+    struct SlotRow : public juce::Component
+    {
+        SlotRow (const juce::String& name, bool bypassed, bool missing)
+        {
+            nameButton.setButtonText (name.isEmpty() ? "?" : name + (missing ? " (missing)" : ""));
+            nameButton.setColour (juce::TextButton::buttonColourId, juce::Colours::transparentBlack);
+            nameButton.setColour (juce::TextButton::textColourOffId, bypassed ? juce::Colours::grey : juce::Colours::white);
+            addAndMakeVisible (nameButton);
+            bypassButton.setButtonText ("B");
+            bypassButton.setClickingTogglesState (true);
+            bypassButton.setToggleState (bypassed, juce::dontSendNotification);
+            bypassButton.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xff3d7ab8));
+            addAndMakeVisible (bypassButton);
+            removeButton.setButtonText ("x");
+            addAndMakeVisible (removeButton);
+        }
+        void resized() override
+        {
+            auto area = getLocalBounds();
+            removeButton.setBounds (area.removeFromRight (14).reduced (1));
+            bypassButton.setBounds (area.removeFromRight (18).reduced (1));
+            nameButton.setBounds (area);
+        }
+        juce::TextButton nameButton, bypassButton, removeButton;
+    };
+
+    void setInserts (const Track::InsertList& inserts)
+    {
+        slotRows.clear();
+        for (size_t i = 0; i < inserts.size() && i < 4; ++i)
+        {
+            auto row = std::make_unique<SlotRow> (inserts[i].desc.name, inserts[i].bypassed, inserts[i].instance == nullptr);
+            row->nameButton.addListener (this);
+            row->bypassButton.addListener (this);
+            row->removeButton.addListener (this);
+            addAndMakeVisible (row.get());
+            slotRows.push_back (std::move (row));
+        }
+        resized();
+    }
 
     MixerStripComponent (TrackState& s, GlobalState& g, bool isMain)
         : state (&s), global (&g), main (isMain),
@@ -2372,10 +2854,9 @@ public:
     {
         insertsLabel.setText ("Inserts", juce::dontSendNotification);
         insertsLabel.setFont (10.0f);
-        addAndMakeVisible (insertsLabel);
         addButton.setButtonText ("+");
         addButton.addListener (this);
-        addAndMakeVisible (addButton);
+        if (! main) { addAndMakeVisible (insertsLabel); addAndMakeVisible (addButton); }
         muteButton.setButtonText ("M");
         muteButton.setClickingTogglesState (true);
         muteButton.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xff3d7ab8));
@@ -2411,9 +2892,14 @@ public:
     void resized() override
     {
         auto area = getLocalBounds().reduced (4);
-        auto insRow = area.removeFromTop (20);
-        insertsLabel.setBounds (insRow.removeFromLeft (52));
-        addButton.setBounds (insRow.removeFromLeft (24).reduced (1));
+        if (! main)
+        {
+            auto insRow = area.removeFromTop (20);
+            insertsLabel.setBounds (insRow.removeFromLeft (52));
+            addButton.setBounds (insRow.removeFromLeft (24).reduced (1));
+            for (auto& row : slotRows)
+                row->setBounds (area.removeFromTop (16));
+        }
         auto msRow = area.removeFromTop (22);
         if (! main)
         {
@@ -2431,6 +2917,15 @@ public:
         if (b == &addButton && onAddPlugin != nullptr) onAddPlugin();
         else if (b == &muteButton && state != nullptr) state->muted.store (muteButton.getToggleState());
         else if (b == &soloButton && state != nullptr) state->solo.store (soloButton.getToggleState());
+        else
+        {
+            for (size_t i = 0; i < slotRows.size(); ++i)
+            {
+                if (b == &slotRows[i]->nameButton && onOpenInsert != nullptr) { onOpenInsert ((int) i); return; }
+                if (b == &slotRows[i]->bypassButton && onToggleInsertBypass != nullptr) { onToggleInsertBypass ((int) i); return; }
+                if (b == &slotRows[i]->removeButton && onRemoveInsert != nullptr) { onRemoveInsert ((int) i); return; }
+            }
+        }
     }
 
     void sliderValueChanged (juce::Slider* s) override
@@ -2460,6 +2955,7 @@ private:
     LevelMeter meter;
     juce::Label insertsLabel, nameLabel;
     juce::TextButton addButton, muteButton, soloButton;
+    std::vector<std::unique_ptr<SlotRow>> slotRows;
     juce::Slider fader;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MixerStripComponent)
 };
@@ -2469,6 +2965,14 @@ private:
 class MixerComponent : public juce::Component
 {
 public:
+    // Plugin callbacks into MainComponent (track index, slot index).
+    std::function<void (int, const juce::PluginDescription&)> onPluginChosen;
+    std::function<void (int, int)> onOpenPluginEditor;
+    std::function<void (int, int)> onRemovePlugin;
+    std::function<void (int, int)> onTogglePluginBypass;
+    std::function<void()> onRequestPluginScan;
+    juce::KnownPluginList* knownList = nullptr;
+
     MixerComponent (std::vector<std::shared_ptr<Track>>& t, GlobalState& g)
         : tracks (t), global (g)
     {
@@ -2477,21 +2981,31 @@ public:
     void rebuild()
     {
         strips.clear();
-        for (auto& t : tracks)
+        for (size_t ti = 0; ti < tracks.size(); ++ti)
         {
+            auto& t = tracks[ti];
             auto strip = std::make_unique<MixerStripComponent> (t->state, global, false);
             strip->setNameText (t->name);
-            strip->onAddPlugin = [this] { openPluginSearch(); };
+            strip->onAddPlugin = [this, ti] { openPluginSearch ((int) ti); };
+            if (auto ins = t->loadInserts()) strip->setInserts (*ins);
+            strip->onOpenInsert = [this, ti] (int slot) { if (onOpenPluginEditor != nullptr) onOpenPluginEditor ((int) ti, slot); };
+            strip->onRemoveInsert = [this, ti] (int slot) { if (onRemovePlugin != nullptr) onRemovePlugin ((int) ti, slot); };
+            strip->onToggleInsertBypass = [this, ti] (int slot) { if (onTogglePluginBypass != nullptr) onTogglePluginBypass ((int) ti, slot); };
             addAndMakeVisible (strip.get());
             strips.push_back (std::move (strip));
         }
         TrackState& mainState = tracks.empty() ? dummyState : tracks[0]->state;
         mainStrip = std::make_unique<MixerStripComponent> (mainState, global, true);
         mainStrip->setNameText ("Main");
-        mainStrip->onAddPlugin = [this] { openPluginSearch(); };
         addAndMakeVisible (mainStrip.get());
         resized();
         repaint();
+    }
+
+    void refreshPluginSearch() { if (pluginWindow != nullptr) pluginWindow->refreshList(); }
+    void setPluginScanStatus (bool scanning, const juce::String& text)
+    {
+        if (pluginWindow != nullptr) pluginWindow->setScanState (scanning, text);
     }
 
     void paint (juce::Graphics& g) override
@@ -2511,10 +3025,17 @@ public:
             mainStrip->setBounds (area.removeFromLeft (96).reduced (2));
     }
 
-    void openPluginSearch()
+    void openPluginSearch (int trackIndex)
     {
+        if (knownList == nullptr) return;
         if (pluginWindow == nullptr)
-            pluginWindow = std::make_unique<PluginSearchWindow>();
+            pluginWindow = std::make_unique<PluginSearchWindow> (*knownList,
+                [this] (int ti, const juce::PluginDescription& d)
+                {
+                    if (onPluginChosen != nullptr) onPluginChosen (ti, d);
+                },
+                [this] { if (onRequestPluginScan != nullptr) onRequestPluginScan(); });
+        pluginWindow->setTargetTrack (trackIndex);
         pluginWindow->setVisible (true);
         pluginWindow->toFront (true);
     }
@@ -2716,7 +3237,7 @@ class MainComponent : public juce::Component,
                       public juce::Timer
 {
 public:
-    MainComponent() : timeline (clipPlayer, tracks, globalState),
+    MainComponent (juce::AudioDeviceManager& dm) : deviceManager (dm), timeline (clipPlayer, tracks, globalState),
                       tracksArea (timeline, tracks),
                       transport (clipPlayer, globalState, [this] { toggleBrowser(); }, [this] { toggleMixer(); }),
                       mixer (tracks, globalState)
@@ -2774,16 +3295,33 @@ public:
         addTrack(); // Track 1
         setWantsKeyboardFocus (true);
         sourcePlayer.setSource (&clipPlayer);
-        deviceManager.initialiseWithDefaultDevices (0, 2);
         deviceManager.addAudioCallback (&sourcePlayer);
+        formatManager.addDefaultFormats();
+        loadKnownPlugins();
+        timeline.onCreatePluginInstance = [this] (const juce::PluginDescription& d, const juce::String& st)
+            { return createPluginInstance (d, st); };
+        timeline.onRetirePluginInstance = [this] (std::shared_ptr<juce::AudioPluginInstance> p)
+            { retirePluginInstance (std::move (p)); };
+        mixer.onPluginChosen = [this] (int ti, const juce::PluginDescription& d) { addPluginToTrack (ti, d); };
+        mixer.onOpenPluginEditor = [this] (int ti, int slot) { openPluginEditor (ti, slot); };
+        mixer.onRemovePlugin = [this] (int ti, int slot) { removePluginFromTrack (ti, slot); };
+        mixer.onTogglePluginBypass = [this] (int ti, int slot) { togglePluginBypass (ti, slot); };
+        mixer.onRequestPluginScan = [this] { startPluginScan(); };
+        mixer.knownList = &knownPlugins;
+        lastSavedFingerprint = buildProjectFingerprint();
         startTimerHz (30);
+        setSize (1200, 780); // LAST: setContentOwned resizes the window to fit this component
     }
 
     ~MainComponent() override
     {
         stopTimer();
+        pluginScanCancel.store (true);
+        if (pluginScanThread != nullptr && pluginScanThread->joinable())
+            pluginScanThread->join();
         deviceManager.removeAudioCallback (&sourcePlayer);
         sourcePlayer.setSource (nullptr);
+        saveKnownPlugins();
     }
 
     void addTrack()
@@ -2867,22 +3405,609 @@ public:
         audioWindow->toFront (true);
     }
 
-    // File menu.
-    juce::StringArray getMenuBarNames() override { return { "File" }; }
+    void openVstLocations()
+    {
+        if (vstLocationsWindow == nullptr)
+            vstLocationsWindow = std::make_unique<VstLocationsWindow>();
+        vstLocationsWindow->setVisible (true);
+        vstLocationsWindow->toFront (true);
+    }
+
+    // Known-plugin list: saved next to the settings file as XML.
+    juce::File getKnownPluginsFile() const
+    {
+        return getSimpleDAWSettings().getFile().getSiblingFile ("KnownPlugins.xml");
+    }
+    void loadKnownPlugins()
+    {
+        juce::File f = getKnownPluginsFile();
+        if (! f.existsAsFile()) return;
+        if (auto xml = juce::XmlDocument::parse (f))
+            knownPlugins.recreateFromXml (*xml);
+    }
+    void saveKnownPlugins()
+    {
+        if (auto xml = knownPlugins.createXml())
+            xml->writeTo (getKnownPluginsFile());
+    }
+
+    std::shared_ptr<juce::AudioPluginInstance> createPluginInstance (const juce::PluginDescription& desc, const juce::String& stateBase64)
+    {
+        juce::String error;
+        auto instance = formatManager.createPluginInstance (desc, clipPlayer.getRate(), clipPlayer.getLastBlockSize(), error);
+        if (instance == nullptr) return nullptr;
+        instance->prepareToPlay (clipPlayer.getRate(), clipPlayer.getLastBlockSize());
+        if (stateBase64.isNotEmpty())
+        {
+            juce::MemoryBlock state;
+            juce::MemoryOutputStream out (state, false);
+            if (juce::Base64::convertFromBase64 (out, stateBase64))
+            {
+                out.flush();
+                instance->setStateInformation (state.getData(), (int) state.getSize());
+            }
+        }
+        return std::shared_ptr<juce::AudioPluginInstance> (std::move (instance));
+    }
+    void retirePluginInstance (std::shared_ptr<juce::AudioPluginInstance> instance)
+    {
+        if (instance == nullptr) return;
+        retiredPlugins.push_back ({ std::move (instance), juce::Time::getMillisecondCounter() });
+    }
+    void flushRetiredPlugins()
+    {
+        const auto now = juce::Time::getMillisecondCounter();
+        retiredPlugins.erase (std::remove_if (retiredPlugins.begin(), retiredPlugins.end(),
+            [now] (auto& e)
+            {
+                if (now - e.second < 1000) return false;
+                e.first->releaseResources();
+                return true;
+            }), retiredPlugins.end());
+    }
+
+    void addPluginToTrack (int trackIndex, const juce::PluginDescription& desc)
+    {
+        if (trackIndex < 0 || trackIndex >= (int) tracks.size()) return;
+        if (desc.isInstrument)
+        {
+            juce::AlertWindow::showMessageBoxAsync (juce::AlertWindow::InfoIcon, "Instruments",
+                "Instrument plugins are not in v1 - inserts are effects only.");
+            return;
+        }
+        auto& track = *tracks[(size_t) trackIndex];
+        if (auto ins = track.loadInserts())
+            if (ins->size() >= 4)
+            {
+                juce::AlertWindow::showMessageBoxAsync (juce::AlertWindow::InfoIcon, "Insert limit",
+                    "4 inserts per track in v1.");
+                return;
+            }
+        auto instance = createPluginInstance (desc, "");
+        if (instance == nullptr)
+        {
+            juce::AlertWindow::showMessageBoxAsync (juce::AlertWindow::WarningIcon, "Plugin failed",
+                "Could not load " + desc.name + ".");
+            return;
+        }
+        timeline.pushUndo();
+        track.modifyInserts ([&] (Track::InsertList& list)
+        {
+            InsertSlot slot;
+            slot.instance = instance;
+            slot.desc = desc;
+            slot.bypassed = false;
+            list.push_back (std::move (slot));
+        });
+        mixer.rebuild();
+        updateWindowTitle();
+    }
+    void removePluginFromTrack (int trackIndex, int slotIndex)
+    {
+        if (trackIndex < 0 || trackIndex >= (int) tracks.size()) return;
+        auto& track = *tracks[(size_t) trackIndex];
+        auto ins = track.loadInserts();
+        if (ins == nullptr || slotIndex < 0 || slotIndex >= (int) ins->size()) return;
+        timeline.pushUndo();
+        std::shared_ptr<juce::AudioPluginInstance> removed;
+        track.modifyInserts ([&] (Track::InsertList& list)
+        {
+            removed = list[(size_t) slotIndex].instance;
+            list.erase (list.begin() + slotIndex);
+        });
+        if (removed != nullptr)
+        {
+            retirePluginInstance (removed);
+            for (auto& e : pluginEditorWindows)
+                if (e.instance == removed) e.window->setVisible (false);
+        }
+        mixer.rebuild();
+        updateWindowTitle();
+    }
+    void togglePluginBypass (int trackIndex, int slotIndex)
+    {
+        if (trackIndex < 0 || trackIndex >= (int) tracks.size()) return;
+        auto ins = tracks[(size_t) trackIndex]->loadInserts();
+        if (ins == nullptr || slotIndex < 0 || slotIndex >= (int) ins->size()) return;
+        timeline.pushUndo();
+        tracks[(size_t) trackIndex]->modifyInserts ([&] (Track::InsertList& list)
+        {
+            list[(size_t) slotIndex].bypassed = ! list[(size_t) slotIndex].bypassed;
+        });
+        mixer.rebuild();
+    }
+    void openPluginEditor (int trackIndex, int slotIndex)
+    {
+        if (trackIndex < 0 || trackIndex >= (int) tracks.size()) return;
+        auto ins = tracks[(size_t) trackIndex]->loadInserts();
+        if (ins == nullptr || slotIndex < 0 || slotIndex >= (int) ins->size()) return;
+        auto instance = (*ins)[(size_t) slotIndex].instance;
+        if (instance == nullptr) return;
+        for (auto& e : pluginEditorWindows)
+        {
+            if (e.instance == instance)
+            {
+                e.window->setVisible (true);
+                e.window->toFront (true);
+                return;
+            }
+        }
+        juce::AudioProcessorEditor* editor = instance->createEditor();
+        if (editor == nullptr)
+            editor = new juce::GenericAudioProcessorEditor (*instance);
+        OpenEditor entry;
+        entry.instance = instance;
+        entry.window = std::make_unique<PluginEditorWindow> (instance->getName(), editor);
+        pluginEditorWindows.push_back (std::move (entry));
+    }
+    void startPluginScan()
+    {
+        if (pluginScanThread != nullptr && pluginScanThread->joinable()) return;
+        juce::AudioPluginFormat* vst3 = nullptr;
+        for (int i = 0; i < formatManager.getNumFormats(); ++i)
+            if (formatManager.getFormat (i)->getName() == "VST3") vst3 = formatManager.getFormat (i);
+        if (vst3 == nullptr) return;
+        mixer.setPluginScanStatus (true, "Scanning VST folders...");
+        pluginScanCancel.store (false);
+        juce::FileSearchPath searchPaths (VstLocationsComponent::loadPaths().joinIntoString (";"));
+        juce::File deadMansPedal = getSimpleDAWSettings().getFile().getSiblingFile ("VstScanCrash.txt");
+        pluginScanThread = std::make_unique<std::thread> ([this, vst3, searchPaths, deadMansPedal]
+        {
+            juce::PluginDirectoryScanner scanner (knownPlugins, *vst3, searchPaths, true, deadMansPedal, false);
+            juce::String name;
+            while (! pluginScanCancel.load() && scanner.scanNextFile (true, name)) {}
+            juce::MessageManager::callAsync ([this]
+            {
+                saveKnownPlugins();
+                mixer.setPluginScanStatus (false, "Scan finished.");
+                mixer.refreshPluginSearch();
+            });
+        });
+    }
+
+    // Lightweight dirty check: metadata only, no audio copies. Plugin
+    // parameter tweaks are not in the fingerprint (state blobs are too
+    // heavy to hash every 30 seconds); arrangement and mixer edits are.
+    juce::String buildProjectFingerprint() const
+    {
+        juce::String fp;
+        fp << "tempo=" << juce::String (globalState.tempoBpm.load()) << ";";
+        fp << "master=" << juce::String (globalState.masterVolume.load()) << ";";
+        fp << "loop=" << (globalState.loopEnabled.load() ? "1" : "0") << ";";
+        fp << "ls=" << juce::String (globalState.loopStartSec.load()) << ";";
+        fp << "le=" << juce::String (globalState.loopEndSec.load()) << ";";
+        fp << "met=" << (globalState.metronomeEnabled.load() ? "1" : "0") << ";";
+        for (auto& t : tracks)
+        {
+            fp << "T[" << t->name << "," << juce::String (t->state.volume.load()) << "," << juce::String (t->state.pan.load())
+               << "," << (t->state.muted.load() ? "1" : "0") << "," << (t->state.solo.load() ? "1" : "0")
+               << "," << juce::String (t->state.eqLowDb.load()) << "," << juce::String (t->state.eqMidDb.load())
+               << "," << juce::String (t->state.eqHighDb.load()) << "," << juce::String (t->state.compGainDb.load())
+               << "," << juce::String (t->state.compReduction.load()) << "]";
+            if (auto clips = t->loadClips())
+                for (auto& c : *clips)
+                    fp << "C[" << c->id << "," << c->name << "," << c->startSample.load() << "," << c->buffer.getNumSamples() << "," << c->sampleRate << "]";
+            if (auto ins = t->loadInserts())
+                for (auto& slot : *ins)
+                    fp << "P[" << slot.desc.fileOrIdentifier << "," << slot.desc.uniqueId << "," << (slot.bypassed ? "1" : "0") << "]";
+        }
+        return fp;
+    }
+    bool isDirty() const { return buildProjectFingerprint() != lastSavedFingerprint; }
+
+    // Project JSON for save: tracks, clips (audio lives in the zip as
+    // audio/N.wav, in the same order), inserts with live plugin state.
+    juce::var buildProjectJson (const TimelineComponent::SongSnap& snap) const
+    {
+        auto* root = new juce::DynamicObject();
+        root->setProperty ("app", "SimpleDAW");
+        root->setProperty ("version", juce::JUCEApplication::getInstance()->getApplicationVersion());
+        root->setProperty ("tempo", globalState.tempoBpm.load());
+        root->setProperty ("masterVolume", globalState.masterVolume.load());
+        root->setProperty ("loopEnabled", globalState.loopEnabled.load());
+        root->setProperty ("loopStartSec", globalState.loopStartSec.load());
+        root->setProperty ("loopEndSec", globalState.loopEndSec.load());
+        root->setProperty ("metronome", globalState.metronomeEnabled.load());
+        juce::Array<juce::var> trackArr;
+        int audioIdx = 0;
+        for (auto& ts : snap.tracks)
+        {
+            auto* tobj = new juce::DynamicObject();
+            tobj->setProperty ("name", ts.name);
+            tobj->setProperty ("volume", ts.volume);
+            tobj->setProperty ("pan", ts.pan);
+            tobj->setProperty ("muted", ts.muted);
+            tobj->setProperty ("solo", ts.solo);
+            tobj->setProperty ("eqLow", ts.eqLow);
+            tobj->setProperty ("eqMid", ts.eqMid);
+            tobj->setProperty ("eqHigh", ts.eqHigh);
+            tobj->setProperty ("compGain", ts.compGain);
+            tobj->setProperty ("compReduction", ts.compReduction);
+            juce::Array<juce::var> clipArr;
+            for (auto& cs : ts.clips)
+            {
+                auto* cobj = new juce::DynamicObject();
+                cobj->setProperty ("id", cs.id);
+                cobj->setProperty ("name", cs.name);
+                cobj->setProperty ("startSample", (juce::int64) cs.startSample);
+                cobj->setProperty ("sampleRate", cs.sampleRate);
+                cobj->setProperty ("audio", "audio/" + juce::String (audioIdx++) + ".wav");
+                clipArr.add (juce::var (cobj));
+            }
+            tobj->setProperty ("clips", clipArr);
+            juce::Array<juce::var> insArr;
+            for (auto& isn : ts.inserts)
+            {
+                auto* iobj = new juce::DynamicObject();
+                iobj->setProperty ("format", isn.desc.pluginFormatName);
+                iobj->setProperty ("name", isn.desc.name);
+                iobj->setProperty ("file", isn.desc.fileOrIdentifier);
+                iobj->setProperty ("uid", isn.desc.uniqueId);
+                iobj->setProperty ("version", isn.desc.version);
+                iobj->setProperty ("bypassed", isn.bypassed);
+                iobj->setProperty ("state", isn.stateBase64);
+                insArr.add (juce::var (iobj));
+            }
+            tobj->setProperty ("inserts", insArr);
+            trackArr.add (juce::var (tobj));
+        }
+        root->setProperty ("tracks", trackArr);
+        return juce::var (root);
+    }
+
+    static const juce::ZipFile::ZipEntry* findZipEntry (const juce::ZipFile& zip, const juce::String& path)
+    {
+        for (int i = 0; i < zip.getNumEntries(); ++i)
+            if (auto* e = zip.getEntry (i))
+                if (e->filename == path) return e;
+        return nullptr;
+    }
+
+    // .sdaw file = a zip with project.json + audio/N.wav (32-bit float WAVs,
+    // one per clip, in the same order as the json). Write to a temp file,
+    // then rename over the target, so a crash mid-save never corrupts it.
+    bool saveProjectToFile (const juce::File& file, bool isAutosave)
+    {
+        auto snap = timeline.capture (true);
+        juce::String jsonText = juce::JSON::toString (buildProjectJson (snap), true);
+        juce::File tempDir = juce::File::getSpecialLocation (juce::File::tempDirectory)
+            .getChildFile ("SimpleDAW-save-" + juce::String (juce::Random::getSystemRandom().nextInt()));
+        if (! tempDir.createDirectory()) return false;
+        juce::File audioDir = tempDir.getChildFile ("audio");
+        audioDir.createDirectory();
+        int audioIdx = 0;
+        juce::WavAudioFormat wavFormat;
+        for (auto& ts : snap.tracks)
+        {
+            for (auto& cs : ts.clips)
+            {
+                juce::File wavFile = audioDir.getChildFile (juce::String (audioIdx++) + ".wav");
+                std::unique_ptr<juce::AudioFormatWriter> writer (wavFormat.createWriterFor (
+                    new juce::FileOutputStream (wavFile), cs.sampleRate,
+                    (unsigned int) cs.buffer.getNumChannels(), 32, {}, 0));
+                if (writer == nullptr) { tempDir.deleteRecursively(); return false; }
+                if (! writer->writeFromAudioSampleBuffer (cs.buffer, 0, cs.buffer.getNumSamples()))
+                { tempDir.deleteRecursively(); return false; }
+            }
+        }
+        juce::File jsonFile = tempDir.getChildFile ("project.json");
+        if (! jsonFile.replaceWithText (jsonText)) { tempDir.deleteRecursively(); return false; }
+        juce::File tempSdaw = file.getSiblingFile (file.getFileName() + ".tmp");
+        {
+            juce::FileOutputStream out (tempSdaw);
+            if (! out.openedOk()) { tempDir.deleteRecursively(); return false; }
+            juce::ZipFile::Builder builder;
+            builder.addFile (jsonFile, 9, "project.json");
+            for (int i = 0; i < audioIdx; ++i)
+                builder.addFile (audioDir.getChildFile (juce::String (i) + ".wav"), 9, "audio/" + juce::String (i) + ".wav");
+            if (! builder.writeToStream (out, nullptr)) { tempDir.deleteRecursively(); tempSdaw.deleteFile(); return false; }
+        }
+        tempDir.deleteRecursively();
+        if (! tempSdaw.moveFileTo (file)) { tempSdaw.deleteFile(); return false; }
+        if (! isAutosave)
+        {
+            projectFile = file;
+            lastSavedFingerprint = buildProjectFingerprint();
+            lastAutosavedFingerprint = lastSavedFingerprint;
+            getAutosaveFileFor (file).deleteFile();
+            getUntitledAutosaveFile().deleteFile();
+            addRecentSongFile (file);
+            updateWindowTitle();
+        }
+        return true;
+    }
+
+    bool loadProjectFromFile (const juce::File& file, const juce::File& useAsProjectFile = juce::File())
+    {
+        juce::ZipFile zip (file);
+        if (zip.getNumEntries() <= 0) return false;
+        auto* jsonEntry = findZipEntry (zip, "project.json");
+        if (jsonEntry == nullptr) return false;
+        std::unique_ptr<juce::InputStream> jsonStream (zip.createStreamForEntry (*jsonEntry));
+        if (jsonStream == nullptr) return false;
+        juce::var parsed = juce::JSON::parse (jsonStream->readEntireStreamAsString());
+        if (! parsed.isObject()) return false;
+        auto* root = parsed.getDynamicObject();
+        if (root == nullptr || root->getProperty ("app").toString() != "SimpleDAW") return false;
+        TimelineComponent::SongSnap snap;
+        snap.selectedTrack = 0;
+        juce::WavAudioFormat wavFormat;
+        if (auto* trackArr = root->getProperty ("tracks").getArray())
+        {
+            for (auto& tVar : *trackArr)
+            {
+                auto* tobj = tVar.getDynamicObject();
+                if (tobj == nullptr) continue;
+                TimelineComponent::TrackSnap ts;
+                ts.name = tobj->getProperty ("name").toString();
+                ts.volume = (float) tobj->getProperty ("volume");
+                ts.pan = (float) tobj->getProperty ("pan");
+                ts.eqLow = (float) tobj->getProperty ("eqLow");
+                ts.eqMid = (float) tobj->getProperty ("eqMid");
+                ts.eqHigh = (float) tobj->getProperty ("eqHigh");
+                ts.compGain = (float) tobj->getProperty ("compGain");
+                ts.compReduction = (float) tobj->getProperty ("compReduction");
+                ts.muted = (bool) tobj->getProperty ("muted");
+                ts.solo = (bool) tobj->getProperty ("solo");
+                if (auto* clipArr = tobj->getProperty ("clips").getArray())
+                {
+                    for (auto& cVar : *clipArr)
+                    {
+                        auto* cobj = cVar.getDynamicObject();
+                        if (cobj == nullptr) continue;
+                        TimelineComponent::ClipSnap cs;
+                        cs.id = (int) cobj->getProperty ("id");
+                        cs.name = cobj->getProperty ("name").toString();
+                        cs.colour = kPalette[(size_t) (cs.id % 8)];
+                        cs.sampleRate = (double) cobj->getProperty ("sampleRate");
+                        cs.startSample = (juce::int64) cobj->getProperty ("startSample");
+                        auto* entry = findZipEntry (zip, cobj->getProperty ("audio").toString());
+                        if (entry == nullptr) continue;
+                        std::unique_ptr<juce::InputStream> audioStream (zip.createStreamForEntry (*entry));
+                        if (audioStream == nullptr) continue;
+                        std::unique_ptr<juce::AudioFormatReader> reader (wavFormat.createReaderFor (audioStream.release(), true));
+                        if (reader == nullptr) continue;
+                        cs.sampleRate = reader->sampleRate;
+                        cs.buffer.setSize ((int) reader->numChannels, (int) reader->lengthInSamples);
+                        reader->read (&cs.buffer, 0, (int) reader->lengthInSamples, 0, true, true);
+                        ts.clips.push_back (std::move (cs));
+                    }
+                }
+                if (auto* insArr = tobj->getProperty ("inserts").getArray())
+                {
+                    for (auto& iVar : *insArr)
+                    {
+                        auto* iobj = iVar.getDynamicObject();
+                        if (iobj == nullptr) continue;
+                        TimelineComponent::InsertSnap isn;
+                        isn.desc.pluginFormatName = iobj->getProperty ("format").toString();
+                        isn.desc.name = iobj->getProperty ("name").toString();
+                        isn.desc.fileOrIdentifier = iobj->getProperty ("file").toString();
+                        isn.desc.uniqueId = (int) iobj->getProperty ("uid");
+                        isn.desc.version = iobj->getProperty ("version").toString();
+                        isn.bypassed = (bool) iobj->getProperty ("bypassed");
+                        isn.stateBase64 = iobj->getProperty ("state").toString();
+                        ts.inserts.push_back (std::move (isn));
+                    }
+                }
+                snap.tracks.push_back (std::move (ts));
+            }
+        }
+        globalState.tempoBpm.store ((double) root->getProperty ("tempo"));
+        globalState.masterVolume.store ((float) root->getProperty ("masterVolume"));
+        globalState.loopEnabled.store ((bool) root->getProperty ("loopEnabled"));
+        globalState.loopStartSec.store ((double) root->getProperty ("loopStartSec"));
+        globalState.loopEndSec.store ((double) root->getProperty ("loopEndSec"));
+        globalState.metronomeEnabled.store ((bool) root->getProperty ("metronome"));
+        clipPlayer.stop();
+        timeline.restore (snap);
+        selectTrack (0);
+        resized();
+        repaint();
+        projectFile = useAsProjectFile == juce::File() ? file : useAsProjectFile;
+        lastSavedFingerprint = buildProjectFingerprint();
+        lastAutosavedFingerprint = lastSavedFingerprint;
+        addRecentSongFile (projectFile);
+        updateWindowTitle();
+        juce::StringArray missingPlugins;
+        for (auto& t : tracks)
+            if (auto ins = t->loadInserts())
+                for (auto& slot : *ins)
+                    if (slot.instance == nullptr)
+                        missingPlugins.addIfNotAlreadyThere (slot.desc.name);
+        if (! missingPlugins.isEmpty())
+            juce::AlertWindow::showMessageBoxAsync (juce::AlertWindow::WarningIcon, "Missing plugins",
+                "These plugins could not be loaded:\n" + missingPlugins.joinIntoString ("\n"));
+        return true;
+    }
+
+    // Runs onProceed only after unsaved changes are handled. Every dialog
+    // here is async: this build has no modal loops (JUCE_MODAL_LOOPS_PERMITTED
+    // is 0 on Linux), so nothing may block for a file or a button.
+    void withSavedCheck (std::function<void()> onProceed)
+    {
+        if (! isDirty()) { onProceed(); return; }
+        juce::AlertWindow::showAsync (
+            juce::MessageBoxOptions()
+                .withIconType (juce::AlertWindow::QuestionIcon)
+                .withTitle ("Unsaved changes")
+                .withMessage ("Save changes to " + getSongName() + " before continuing?")
+                .withButton ("Save")
+                .withButton ("Don't save")
+                .withButton ("Cancel"),
+            [this, onProceed] (int result)
+            {
+                if (result == 2) return;                  // Cancel
+                if (result == 1) { onProceed(); return; } // Don't save
+                if (projectFile != juce::File())
+                {
+                    if (saveProjectToFile (projectFile, false)) onProceed();
+                    else showSaveFailed();
+                    return;
+                }
+                saveProjectAsAsync ([onProceed] (bool saved) { if (saved) onProceed(); });
+            });
+    }
+    void showSaveFailed()
+    {
+        juce::AlertWindow::showMessageBoxAsync (juce::AlertWindow::WarningIcon, "Save failed",
+            "The song could not be saved. Try Save As with a different folder.");
+    }
+    void saveProject()
+    {
+        if (projectFile != juce::File())
+        {
+            if (! saveProjectToFile (projectFile, false)) showSaveFailed();
+            return;
+        }
+        saveProjectAsAsync ([] (bool) {});
+    }
+    void saveProjectAsAsync (std::function<void (bool)> onDone)
+    {
+        auto chooser = std::make_shared<juce::FileChooser> ("Save song as",
+            juce::File::getSpecialLocation (juce::File::userDocumentsDirectory)
+                .getChildFile (getSongName() + ".sdaw"), "*.sdaw");
+        chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
+            [this, chooser, onDone] (const juce::FileChooser& fc)
+            {
+                juce::File file = fc.getResult();
+                if (file == juce::File()) { onDone (false); return; }
+                if (file.getFileExtension().isEmpty()) file = file.withFileExtension ("sdaw");
+                if (! saveProjectToFile (file, false)) { showSaveFailed(); onDone (false); return; }
+                onDone (true);
+            });
+    }
+    void newProject()
+    {
+        withSavedCheck ([this] { doNewProject(); });
+    }
+    void doNewProject()
+    {
+        TimelineComponent::SongSnap snap;
+        TimelineComponent::TrackSnap ts;
+        ts.name = "Track 1";
+        snap.tracks.push_back (std::move (ts));
+        snap.selectedTrack = 0;
+        clipPlayer.stop();
+        timeline.restore (snap);
+        projectFile = juce::File();
+        lastSavedFingerprint = buildProjectFingerprint();
+        selectTrack (0);
+        resized();
+        repaint();
+        updateWindowTitle();
+    }
+    void openProject()
+    {
+        withSavedCheck ([this] { doOpenProject(); });
+    }
+    void doOpenProject()
+    {
+        auto chooser = std::make_shared<juce::FileChooser> ("Open song",
+            juce::File::getSpecialLocation (juce::File::userDocumentsDirectory), "*.sdaw");
+        chooser->launchAsync (juce::FileBrowserComponent::canSelectFiles,
+            [this, chooser] (const juce::FileChooser& fc)
+            {
+                juce::File file = fc.getResult();
+                if (file == juce::File()) return;
+                if (! loadProjectFromFile (file))
+                    juce::AlertWindow::showMessageBoxAsync (juce::AlertWindow::WarningIcon, "Open failed",
+                        "That file could not be opened as a SimpleDAW song.");
+            });
+    }
+    void closeSong()
+    {
+        withSavedCheck ([this]
+        {
+            if (! isDirty())
+                getAutosaveFileFor (projectFile).deleteFile();
+            if (onRequestCloseSong != nullptr) onRequestCloseSong();
+        });
+    }
+    void setOnRequestCloseSong (std::function<void()> cb) { onRequestCloseSong = std::move (cb); }
+    juce::String getSongName() const
+    {
+        return projectFile == juce::File() ? "Untitled"
+               : projectFile.getFileNameWithoutExtension();
+    }
+    void updateWindowTitle()
+    {
+        juce::String title = getSongName();
+        if (isDirty()) title = "* " + title;
+        title += " - SimpleDAW v" + juce::JUCEApplication::getInstance()->getApplicationVersion();
+        if (auto* w = findParentComponentOfClass<juce::DocumentWindow>())
+            w->setName (title);
+    }
+
+    static juce::PopupMenu::Item menuFileItem (const juce::String& text, int id, const juce::String& shortcut)
+    {
+        juce::PopupMenu::Item item (text);
+        item.itemID = id;
+        item.shortcutKeyDescription = shortcut;
+        return item;
+    }
+
+    // File menu + Options menu (Options sits next to File).
+    juce::StringArray getMenuBarNames() override { return { "File", "Options" }; }
     juce::PopupMenu getMenuForIndex (int topLevelMenuIndex, const juce::String&) override
     {
         juce::PopupMenu menu;
         if (topLevelMenuIndex == 0)
-            menu.addItem (1, "Export Mixdown...");
+        {
+            menu.addItem (menuFileItem ("New Song", 1, "Ctrl+N"));
+            menu.addItem (menuFileItem ("Open Song...", 2, "Ctrl+O"));
+            menu.addSeparator();
+            menu.addItem (menuFileItem ("Save", 3, "Ctrl+S"));
+            menu.addItem (menuFileItem ("Save As...", 4, ""));
+            menu.addItem (menuFileItem ("Close Song", 5, ""));
+            menu.addSeparator();
+            menu.addItem (menuFileItem ("Export Mixdown...", 6, ""));
+        }
+        else if (topLevelMenuIndex == 1)
+        {
+            menu.addItem (10, "Audio Device...");
+            menu.addItem (11, "VST Locations...");
+        }
         return menu;
     }
     void menuItemSelected (int menuItemID, int topLevelMenuIndex) override
     {
-        if (topLevelMenuIndex == 0 && menuItemID == 1) exportMixdown();
+        if (topLevelMenuIndex == 0)
+        {
+            if (menuItemID == 1) newProject();
+            else if (menuItemID == 2) openProject();
+            else if (menuItemID == 3) saveProject();
+            else if (menuItemID == 4) saveProjectAsAsync ([] (bool) {});
+            else if (menuItemID == 5) closeSong();
+            else if (menuItemID == 6) exportMixdown();
+        }
+        else if (topLevelMenuIndex == 1 && menuItemID == 10) openAudioSettings();
+        else if (topLevelMenuIndex == 1 && menuItemID == 11) openVstLocations();
     }
 
     void exportMixdown()
     {
+        clipPlayer.stop();
         // Exports render only the range between the loop points. No loop
         // points set: tell the user to set them first.
         const double ls = globalState.loopStartSec.load();
@@ -2923,6 +4048,16 @@ public:
         const int64_t totalSamples = (int64_t) ((le - ls) * rate);
         if (totalSamples <= 0) return false;
         const int blockSize = 1024;
+        // Plugins were prepared for the device block size; the export uses
+        // 1024-sample blocks, so re-prepare for the larger of the two.
+        for (auto& t : tracks)
+            if (auto ins = t->loadInserts())
+                for (auto& slot : *ins)
+                    if (slot.instance != nullptr)
+                    {
+                        slot.instance->releaseResources();
+                        slot.instance->prepareToPlay (rate, juce::jmax (clipPlayer.getLastBlockSize(), blockSize));
+                    }
         juce::AudioBuffer<float> mix;
         mix.setSize (2, (int) totalSamples);
         mix.clear();
@@ -3014,6 +4149,21 @@ public:
                 const float g = rt.compGainSmooth * juce::Decibels::decibelsToGain (makeupDb);
                 temp.applyGain (0, 0, numSamples, g);
                 temp.applyGain (1, 0, numSamples, g);
+                // VST inserts (pre-fader), same as the live path. The export
+                // runs on the message thread, so processBlock is safe here.
+                {
+                    auto insertList = track.loadInserts();
+                    if (insertList != nullptr && ! insertList->empty())
+                    {
+                        juce::AudioBuffer<float> ioBuffer (temp.getArrayOfWritePointers(), 2, 0, numSamples);
+                        juce::MidiBuffer midi;
+                        for (auto& slot : *insertList)
+                        {
+                            if (slot.bypassed || slot.instance == nullptr) continue;
+                            slot.instance->processBlock (ioBuffer, midi);
+                        }
+                    }
+                }
                 const float vol = s.volume.load();
                 const float pan = s.pan.load();
                 const float leftGain  = (pan <= 0.0f) ? 1.0f : 1.0f - pan;
@@ -3074,7 +4224,7 @@ public:
         addTrackButton.setBounds (top.removeFromLeft (44).reduced (4));
         transport.setBounds (area.removeFromBottom (64));
         if (mixerOpen)
-            mixer.setBounds (area.removeFromBottom (170));
+            mixer.setBounds (area.removeFromBottom (210));
         else
             mixer.setVisible (false);
         if (browserOpen)
@@ -3126,6 +4276,9 @@ public:
         const bool ctrl = mods.isCtrlDown() || mods.isCommandDown();
         const int kc = key.getKeyCode();
         const juce::juce_wchar tc = key.getTextCharacter();
+        if (ctrl && (kc == 'n' || kc == 'N')) { newProject(); return true; }
+        if (ctrl && (kc == 'o' || kc == 'O')) { openProject(); return true; }
+        if (ctrl && (kc == 's' || kc == 'S')) { saveProject(); return true; }
         if (ctrl && (kc == 'z' || kc == 'Z')) { if (mods.isShiftDown()) timeline.redo(); else timeline.undo(); return true; }
         if (ctrl && (kc == 'y' || kc == 'Y')) { timeline.redo(); return true; }
         if (ctrl && (kc == 'c' || kc == 'C')) { timeline.copySelected(); return true; }
@@ -3189,10 +4342,31 @@ public:
         // Auto-scroll: keep the playhead visible while playing.
         if (clipPlayer.isPlaying())
             tracksArea.scrollTimelineTo (timeline.secondsToX (clipPlayer.getPositionSeconds()));
+        flushRetiredPlugins();
+        // Dirty star in the title, refreshed only when the state changes.
+        juce::String fp = buildProjectFingerprint();
+        if (fp != lastTitleFingerprint)
+        {
+            lastTitleFingerprint = fp;
+            updateWindowTitle();
+        }
+        // Autosave: every 30 seconds (900 ticks at 30 Hz), only when the
+        // song changed since the last save or autosave.
+        if (++autosaveTickCounter >= 900)
+        {
+            autosaveTickCounter = 0;
+            if (fp != lastSavedFingerprint && fp != lastAutosavedFingerprint)
+            {
+                juce::File autosave = projectFile == juce::File()
+                    ? getUntitledAutosaveFile() : getAutosaveFileFor (projectFile);
+                if (saveProjectToFile (autosave, true))
+                    lastAutosavedFingerprint = fp;
+            }
+        }
     }
 
 private:
-    juce::AudioDeviceManager deviceManager;
+    juce::AudioDeviceManager& deviceManager;
     GlobalState globalState;
     std::vector<std::shared_ptr<Track>> tracks;
     ClipPlayer clipPlayer;
@@ -3215,8 +4389,306 @@ private:
     bool mixerOpen = true;
     std::unique_ptr<ChannelEditorWindow> channelEditor;
     std::unique_ptr<AudioSettingsWindow> audioWindow;
+    std::unique_ptr<VstLocationsWindow> vstLocationsWindow;
+    // Project file (empty = never saved) + fingerprint at last save/load.
+    juce::File projectFile;
+    juce::String lastSavedFingerprint;
+    juce::String lastAutosavedFingerprint;
+    juce::String lastTitleFingerprint;
+    int autosaveTickCounter = 0;
+    // VST hosting: format manager + known-plugin list (persisted as XML).
+    juce::AudioPluginFormatManager formatManager;
+    juce::KnownPluginList knownPlugins;
+    std::vector<std::pair<std::shared_ptr<juce::AudioPluginInstance>, juce::uint32>> retiredPlugins;
+    struct OpenEditor
+    {
+        std::shared_ptr<juce::AudioPluginInstance> instance;
+        std::unique_ptr<PluginEditorWindow> window;
+    };
+    std::vector<OpenEditor> pluginEditorWindows;
+    std::unique_ptr<std::thread> pluginScanThread;
+    std::atomic<bool> pluginScanCancel { false };
+    std::function<void()> onRequestCloseSong;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MainComponent)
+};
+
+//==============================================================================
+// Start page, copied from Studio One's start page: big logo on top, New Song
+// and Open buttons under it, Recent Files on the left, Setup in the centre,
+// Tips on the right. A click on a recent song opens it at once. Autosaves
+// left by a crash show up as Recover rows above the recent list.
+class StartPageComponent : public juce::Component,
+                           public juce::ListBoxModel,
+                           public juce::Button::Listener,
+                           public juce::Timer
+{
+public:
+    StartPageComponent (juce::AudioDeviceManager& dm,
+                        std::function<void()> onNew,
+                        std::function<void (const juce::File&, const juce::File&)> onOpen)
+        : deviceManager (dm), onNewSong (std::move (onNew)), onOpenSong (std::move (onOpen))
+    {
+        logoLabel.setText ("SimpleDAW", juce::dontSendNotification);
+        logoLabel.setFont (juce::Font (42.0f, juce::Font::bold));
+        logoLabel.setJustificationType (juce::Justification::centred);
+        addAndMakeVisible (logoLabel);
+        newButton.setButtonText ("New Song...");
+        newButton.addListener (this);
+        addAndMakeVisible (newButton);
+        newSubLabel.setText ("Record and Mix", juce::dontSendNotification);
+        newSubLabel.setJustificationType (juce::Justification::centred);
+        newSubLabel.setColour (juce::Label::textColourId, juce::Colours::grey);
+        addAndMakeVisible (newSubLabel);
+        openButton.setButtonText ("Open...");
+        openButton.addListener (this);
+        addAndMakeVisible (openButton);
+        openSubLabel.setText ("Open existing file", juce::dontSendNotification);
+        openSubLabel.setJustificationType (juce::Justification::centred);
+        openSubLabel.setColour (juce::Label::textColourId, juce::Colours::grey);
+        addAndMakeVisible (openSubLabel);
+        recentLabel.setText ("Recent Files", juce::dontSendNotification);
+        recentLabel.setFont (juce::Font (16.0f, juce::Font::bold));
+        addAndMakeVisible (recentLabel);
+        recentList.setModel (this);
+        recentList.setRowHeight (44);
+        addAndMakeVisible (recentList);
+        setupLabel.setText ("Setup", juce::dontSendNotification);
+        setupLabel.setFont (juce::Font (16.0f, juce::Font::bold));
+        addAndMakeVisible (setupLabel);
+        profileLabel.setText ("j5002", juce::dontSendNotification);
+        profileLabel.setFont (juce::Font (18.0f, juce::Font::bold));
+        addAndMakeVisible (profileLabel);
+        profileSubLabel.setText ("Producer", juce::dontSendNotification);
+        profileSubLabel.setColour (juce::Label::textColourId, juce::Colours::grey);
+        addAndMakeVisible (profileSubLabel);
+        deviceLabel.setJustificationType (juce::Justification::centredLeft);
+        addAndMakeVisible (deviceLabel);
+        configureButton.setButtonText ("Configure Audio Device...");
+        configureButton.addListener (this);
+        addAndMakeVisible (configureButton);
+        tipsLabel.setText ("Tips", juce::dontSendNotification);
+        tipsLabel.setFont (juce::Font (16.0f, juce::Font::bold));
+        addAndMakeVisible (tipsLabel);
+        tipsText.setText ("Space - play / stop\nS - split clip at playhead\nCtrl+S - save song\nCtrl+Z - undo, Ctrl+Y - redo\nX - channel editor\nF5 - browser\nDrag audio files onto a lane", juce::dontSendNotification);
+        tipsText.setColour (juce::Label::textColourId, juce::Colours::lightgrey);
+        addAndMakeVisible (tipsText);
+        versionLabel.setJustificationType (juce::Justification::centredRight);
+        versionLabel.setColour (juce::Label::textColourId, juce::Colours::grey);
+        addAndMakeVisible (versionLabel);
+        rebuildRecoveryRows();
+        refreshRecents();
+        refreshSetup();
+        startTimer (1000);
+        setSize (1200, 780); // LAST: setContentOwned resizes the window to fit this component
+    }
+
+    void timerCallback() override { refreshSetup(); }
+
+    void resized() override
+    {
+        auto area = getLocalBounds().reduced (24);
+        logoLabel.setBounds (area.removeFromTop (64));
+        auto buttons = area.removeFromTop (84);
+        buttons.removeFromLeft (juce::jmax (0, (getWidth() - 480) / 2 - 24));
+        auto newCol = buttons.removeFromLeft (220);
+        newButton.setBounds (newCol.removeFromTop (52));
+        newSubLabel.setBounds (newCol.removeFromTop (20));
+        buttons.removeFromLeft (40);
+        auto openCol = buttons.removeFromLeft (220);
+        openButton.setBounds (openCol.removeFromTop (52));
+        openSubLabel.setBounds (openCol.removeFromTop (20));
+        area.removeFromTop (12);
+        auto cols = area;
+        auto left = cols.removeFromLeft (getWidth() / 3);
+        auto centre = cols.removeFromLeft (getWidth() / 3);
+        if (! recoveryRows.empty())
+        {
+            auto rec = left.removeFromTop (28 + (int) recoveryRows.size() * 36);
+            recoveryLabel.setBounds (rec.removeFromTop (24));
+            for (auto& row : recoveryRows)
+            {
+                auto r = rec.removeFromTop (36);
+                row->label->setBounds (r.removeFromLeft (r.getWidth() - 170));
+                row->recoverButton->setBounds (r.removeFromLeft (80).reduced (2));
+                row->discardButton->setBounds (r.removeFromLeft (80).reduced (2));
+            }
+            left.removeFromTop (8);
+        }
+        recentLabel.setBounds (left.removeFromTop (28));
+        recentList.setBounds (left);
+        setupLabel.setBounds (centre.removeFromTop (28));
+        profileLabel.setBounds (centre.removeFromTop (28));
+        profileSubLabel.setBounds (centre.removeFromTop (20));
+        centre.removeFromTop (12);
+        deviceLabel.setBounds (centre.removeFromTop (44));
+        configureButton.setBounds (centre.removeFromTop (30).removeFromLeft (200));
+        tipsLabel.setBounds (cols.removeFromTop (28));
+        tipsText.setBounds (cols.removeFromTop (180));
+        versionLabel.setBounds (getWidth() - 224, getHeight() - 28, 200, 20);
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (juce::Colour (0xff232323));
+    }
+
+    int getNumRows() override { return (int) recents.size(); }
+    void paintListBoxItem (int row, juce::Graphics& g, int w, int h, bool selected) override
+    {
+        if (row < 0 || row >= (int) recents.size()) return;
+        if (selected) g.fillAll (juce::Colour (0xff2a5a8a));
+        juce::File f (recents[(size_t) row]);
+        g.setColour (juce::Colours::white);
+        g.setFont (14.0f);
+        g.drawText (f.getFileNameWithoutExtension(), 8, 4, w - 16, 20, juce::Justification::centredLeft, true);
+        g.setColour (juce::Colours::grey);
+        g.setFont (11.0f);
+        g.drawText (f.getFullPathName() + "  -  " + relativeDateString (f.getLastModificationTime()),
+                    8, 24, w - 16, 16, juce::Justification::centredLeft, true);
+    }
+    void listBoxItemClicked (int row, const juce::MouseEvent&) override
+    {
+        if (row < 0 || row >= (int) recents.size()) return;
+        juce::File f (recents[(size_t) row]);
+        if (! f.existsAsFile())
+        {
+            removeRecentSongFile (f);
+            refreshRecents();
+            return;
+        }
+        if (onOpenSong != nullptr) onOpenSong (f, juce::File());
+    }
+
+    void buttonClicked (juce::Button* b) override
+    {
+        if (b == &newButton)
+        {
+            if (onNewSong != nullptr) onNewSong();
+        }
+        else if (b == &openButton)
+        {
+            auto chooser = std::make_shared<juce::FileChooser> ("Open song",
+                juce::File::getSpecialLocation (juce::File::userDocumentsDirectory), "*.sdaw");
+            chooser->launchAsync (juce::FileBrowserComponent::canSelectFiles,
+                [this, chooser] (const juce::FileChooser& fc)
+                {
+                    juce::File f = fc.getResult();
+                    if (f != juce::File() && onOpenSong != nullptr) onOpenSong (f, juce::File());
+                });
+        }
+        else if (b == &configureButton)
+        {
+            if (audioWindow == nullptr)
+                audioWindow = std::make_unique<AudioSettingsWindow> (deviceManager);
+            audioWindow->setVisible (true);
+            audioWindow->toFront (true);
+        }
+        else
+        {
+            for (auto& row : recoveryRows)
+            {
+                if (b == row->recoverButton.get())
+                {
+                    if (onOpenSong != nullptr) onOpenSong (row->autosaveFile, row->projectFile);
+                    return;
+                }
+                if (b == row->discardButton.get())
+                {
+                    row->autosaveFile.deleteFile();
+                    rebuildRecoveryRows();
+                    resized();
+                    repaint();
+                    return;
+                }
+            }
+        }
+    }
+
+private:
+    struct RecoveryRow
+    {
+        juce::File autosaveFile;
+        juce::File projectFile; // empty = the song was never saved
+        std::unique_ptr<juce::Label> label;
+        std::unique_ptr<juce::TextButton> recoverButton, discardButton;
+    };
+    void rebuildRecoveryRows()
+    {
+        recoveryRows.clear();
+        auto addRow = [this] (const juce::File& autosave, const juce::File& project)
+        {
+            auto row = std::make_unique<RecoveryRow>();
+            row->autosaveFile = autosave;
+            row->projectFile = project;
+            row->label = std::make_unique<juce::Label>();
+            row->label->setText ("Recovered: " + (project == juce::File() ? juce::String ("Untitled")
+                                   : project.getFileNameWithoutExtension()), juce::dontSendNotification);
+            addAndMakeVisible (row->label.get());
+            row->recoverButton = std::make_unique<juce::TextButton> ("Recover");
+            row->recoverButton->addListener (this);
+            addAndMakeVisible (row->recoverButton.get());
+            row->discardButton = std::make_unique<juce::TextButton> ("Discard");
+            row->discardButton->addListener (this);
+            addAndMakeVisible (row->discardButton.get());
+            recoveryRows.push_back (std::move (row));
+        };
+        juce::File untitled = getUntitledAutosaveFile();
+        if (untitled.existsAsFile()) addRow (untitled, juce::File());
+        for (auto& path : getRecentSongFiles())
+        {
+            juce::File project (path);
+            juce::File autosave = getAutosaveFileFor (project);
+            if (autosave.existsAsFile() && autosave.getLastModificationTime() > project.getLastModificationTime())
+                addRow (autosave, project);
+        }
+        recoveryLabel.setText (recoveryRows.empty() ? "" : "Recovered autosaves", juce::dontSendNotification);
+        recoveryLabel.setFont (juce::Font (16.0f, juce::Font::bold));
+        addAndMakeVisible (recoveryLabel);
+    }
+    void refreshRecents()
+    {
+        recents.clear();
+        for (auto& path : getRecentSongFiles())
+            if (juce::File (path).existsAsFile()) recents.add (path);
+        recentList.updateContent();
+        recentList.repaint();
+    }
+    void refreshSetup()
+    {
+        juce::String text;
+        if (auto* d = deviceManager.getCurrentAudioDevice())
+            text = d->getName() + "\n" + juce::String (d->getCurrentSampleRate(), 1) + " Hz  -  "
+                 + juce::String (d->getCurrentBufferSizeSamples()) + " samples buffer";
+        else
+            text = "No audio device";
+        if (text != lastSetupText)
+        {
+            lastSetupText = text;
+            deviceLabel.setText (text, juce::dontSendNotification);
+        }
+        juce::String v = "SimpleDAW v" + juce::JUCEApplication::getInstance()->getApplicationVersion();
+        if (v != lastVersionText)
+        {
+            lastVersionText = v;
+            versionLabel.setText (v, juce::dontSendNotification);
+        }
+    }
+
+    juce::AudioDeviceManager& deviceManager;
+    std::function<void()> onNewSong;
+    std::function<void (const juce::File&, const juce::File&)> onOpenSong;
+    juce::Label logoLabel, newSubLabel, openSubLabel, recentLabel, setupLabel;
+    juce::Label profileLabel, profileSubLabel, deviceLabel, tipsLabel, tipsText;
+    juce::Label recoveryLabel, versionLabel;
+    juce::TextButton newButton, openButton, configureButton;
+    juce::ListBox recentList;
+    juce::StringArray recents;
+    std::vector<std::unique_ptr<RecoveryRow>> recoveryRows;
+    std::unique_ptr<AudioSettingsWindow> audioWindow;
+    juce::String lastSetupText, lastVersionText;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (StartPageComponent)
 };
 
 //==============================================================================
@@ -3227,18 +4699,53 @@ public:
         : DocumentWindow (name, juce::Colours::darkgrey, DocumentWindow::allButtons)
     {
         setUsingNativeTitleBar (true);
-        setContentOwned (new MainComponent(), true);
+        deviceManager.initialiseWithDefaultDevices (0, 2);
+        showStartPage();
         setResizable (true, true);
         centreWithSize (1200, 780);
         setVisible (true);
     }
 
+    void showStartPage()
+    {
+        setContentOwned (new StartPageComponent (deviceManager,
+            [this] { openNewSong(); },
+            [this] (const juce::File& f, const juce::File& p) { openSongFile (f, p); }), true);
+        setName ("SimpleDAW v" + juce::JUCEApplication::getInstance()->getApplicationVersion());
+    }
+    void openNewSong()
+    {
+        auto* song = new MainComponent (deviceManager);
+        song->setOnRequestCloseSong ([this] { showStartPage(); });
+        setContentOwned (song, true);
+        setName ("Untitled - SimpleDAW v" + juce::JUCEApplication::getInstance()->getApplicationVersion());
+    }
+    void openSongFile (const juce::File& file, const juce::File& useAsProjectFile = juce::File())
+    {
+        auto* song = new MainComponent (deviceManager);
+        song->setOnRequestCloseSong ([this] { showStartPage(); });
+        setContentOwned (song, true);
+        if (! song->loadProjectFromFile (file, useAsProjectFile))
+        {
+            juce::AlertWindow::showMessageBoxAsync (juce::AlertWindow::WarningIcon, "Open failed",
+                "That file could not be opened as a SimpleDAW song.");
+            showStartPage();
+        }
+    }
+
     void closeButtonPressed() override
     {
+        if (auto* song = dynamic_cast<MainComponent*> (getContentComponent()))
+        {
+            song->withSavedCheck ([this] { juce::JUCEApplication::getInstance()->systemRequestedQuit(); });
+            return;
+        }
         juce::JUCEApplication::getInstance()->systemRequestedQuit();
     }
 
 private:
+    juce::AudioDeviceManager deviceManager;
+
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MainWindow)
 };
 
@@ -3247,7 +4754,7 @@ class SimpleDAWApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "SimpleDAW"; }
-    const juce::String getApplicationVersion() override { return "2.3.2"; }
+    const juce::String getApplicationVersion() override { return "2.4.0"; }
     bool moreThanOneInstanceAllowed() override { return true; }
 
     void initialise (const juce::String&) override

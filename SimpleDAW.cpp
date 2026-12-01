@@ -29,7 +29,10 @@
 // Shift+T = delete track, Ctrl+C / Ctrl+V = copy/paste clips,
 // Ctrl+Z = undo, Ctrl+Y = redo, C = metronome on/off, X = channel editor,
 // F5 = browser.
-// No instruments, no recording, no monitoring.
+// Lock-free audio thread: ClipPlayer reads track and clip snapshots through
+// atomic shared_ptrs, and the UI swaps in new snapshots (copy-on-write).
+// The callback takes no lock, reads no files, and allocates nothing in
+// steady state.
 
 #include <JuceHeader.h>
 #include <algorithm>
@@ -78,18 +81,32 @@ struct GlobalState
 };
 
 // One track: its state, its clips, and its per-track DSP (audio thread only).
-// Tracks live in unique_ptrs, so a Track's address never moves.
+// Tracks live in shared_ptrs, so a Track's address never moves.
+// Clips are lock-free: the clip list is an immutable snapshot behind an
+// atomic shared_ptr. The UI copies the list, mutates the copy, and swaps it
+// in with one atomic store. The audio thread only loads the snapshot — it
+// never takes a lock. Clips are immutable once published, except startSample
+// (atomic), which is all a clip move touches.
 struct Clip; // defined below
 struct Track
 {
+    using ClipList = std::vector<std::shared_ptr<Clip>>;
+    Track() { clips.store (std::make_shared<const ClipList>()); }
     TrackState state;
-    std::vector<std::unique_ptr<Clip>> clips;
-    juce::CriticalSection clipLock;
+    std::atomic<std::shared_ptr<const ClipList>> clips;
     juce::String name;
     juce::dsp::IIR::Filter<float> eqLow[2], eqMid[2], eqHigh[2];
     double lastEqRate = -1.0;
     float lastLowDb = 0.0f, lastMidDb = 0.0f, lastHighDb = 0.0f;
     float compGainSmooth = 1.0f; // smoothed linear compressor gain
+
+    std::shared_ptr<const ClipList> loadClips() const { return clips.load(); }
+    template <typename F> void modifyClips (F&& f)
+    {
+        auto copy = std::make_shared<ClipList> (*clips.load());
+        f (*copy);
+        clips.store (std::make_shared<const ClipList> (std::move (*copy)));
+    }
 };
 
 //==============================================================================
@@ -149,14 +166,23 @@ struct Clip
 class ClipPlayer : public juce::AudioSource
 {
 public:
-    void setTracks (std::vector<std::unique_ptr<Track>>* t) { tracks = t; }
+    using TrackList = std::vector<std::shared_ptr<Track>>;
+    // The UI publishes the track list after every structural change
+    // (add/delete/restore). The audio thread only loads this snapshot, so a
+    // track deleted mid-playback stays alive until the callback drops it.
+    void publishTracks (const std::vector<std::shared_ptr<Track>>& t)
+    {
+        playerTracks.store (std::make_shared<const TrackList> (t));
+    }
     void setGlobalState (GlobalState* g) { global = g; }
 
     void prepareToPlay (int samplesPerBlockExpected, double sampleRate) override
     {
         deviceRate.store (sampleRate);
         lastBlockSize = juce::jmax (1, samplesPerBlockExpected);
-        tempBuffer.setSize (2, lastBlockSize);
+        // Pre-size well past any real device block, so the callback never
+        // allocates. The grow check in getNextAudioBlock stays as a safety net.
+        tempBuffer.setSize (2, juce::jmax (lastBlockSize, 8192));
     }
     void releaseResources() override {}
 
@@ -195,7 +221,10 @@ public:
             playhead.store (newPos);
         }
 
-        if (! isPlaying || tracks == nullptr)
+        // One atomic load of the track snapshot: the list the UI published
+        // last. Tracks deleted since then stay alive in this snapshot.
+        auto trackList = playerTracks.load();
+        if (! isPlaying || trackList == nullptr)
         {
             global->masterPeak.store (0.0f);
             return;
@@ -206,10 +235,10 @@ public:
 
         // Solo: if any track is soloed, only soloed tracks sound.
         bool anySolo = false;
-        for (auto& t : *tracks)
+        for (auto& t : *trackList)
             if (t->state.solo.load()) { anySolo = true; break; }
 
-        for (auto& t : *tracks)
+        for (auto& t : *trackList)
         {
             TrackState& s = t->state;
             if (s.muted.load() || (anySolo && ! s.solo.load()))
@@ -218,9 +247,11 @@ public:
                 continue;
             }
             tempBuffer.clear();
-            // Render this track's clips into the temp buffer.
+            // Render this track's clips into the temp buffer. No lock: the
+            // clip list is an immutable snapshot, and clips only change
+            // position via the atomic startSample.
             {
-                juce::ScopedLock sl (t->clipLock);
+                auto clipList = t->loadClips();
                 for (int n = 0; n < info.numSamples; ++n)
                 {
                     int64_t tt = pos + n;
@@ -229,7 +260,7 @@ public:
                         if (tt >= loopEndS) tt = loopStartS + (tt - loopEndS) % loopLenS;
                     }
                     else if (tt >= end) break;
-                    for (auto& c : t->clips)
+                    for (auto& c : *clipList)
                     {
                         const int64_t cs = c->startSample.load();
                         const int64_t ce = c->getEndSample (rate);
@@ -436,7 +467,7 @@ private:
         }
     }
 
-    std::vector<std::unique_ptr<Track>>* tracks = nullptr;
+    std::atomic<std::shared_ptr<const TrackList>> playerTracks;
     GlobalState* global = nullptr;
     juce::AudioBuffer<float> tempBuffer;
     int lastBlockSize = 512;
@@ -648,7 +679,7 @@ class TimelineComponent : public juce::Component,
                           public juce::FileDragAndDropTarget
 {
 public:
-    TimelineComponent (ClipPlayer& p, std::vector<std::unique_ptr<Track>>& t, GlobalState& g)
+    TimelineComponent (ClipPlayer& p, std::vector<std::shared_ptr<Track>>& t, GlobalState& g)
         : player (p), tracks (t), global (g)
     {
         setWantsKeyboardFocus (true);
@@ -766,8 +797,7 @@ public:
             ts.eqHigh = t->state.eqHighDb.load(); ts.compGain = t->state.compGainDb.load();
             ts.compReduction = t->state.compReduction.load();
             ts.muted = t->state.muted.load(); ts.solo = t->state.solo.load();
-            juce::ScopedLock sl (t->clipLock);
-            for (auto& c : t->clips)
+            for (auto& c : *t->loadClips())
             {
                 ClipSnap cs;
                 cs.id = c->id; cs.name = c->name; cs.colour = c->colour;
@@ -785,27 +815,30 @@ public:
         tracks.clear();
         for (auto& ts : s.tracks)
         {
-            auto t = std::make_unique<Track>();
+            auto t = std::make_shared<Track>();
             t->name = ts.name;
             t->state.volume.store (ts.volume); t->state.pan.store (ts.pan);
             t->state.eqLowDb.store (ts.eqLow); t->state.eqMidDb.store (ts.eqMid);
             t->state.eqHighDb.store (ts.eqHigh); t->state.compGainDb.store (ts.compGain);
             t->state.compReduction.store (ts.compReduction);
             t->state.muted.store (ts.muted); t->state.solo.store (ts.solo);
+            Track::ClipList list;
             for (auto& cs : ts.clips)
             {
-                auto c = std::make_unique<Clip>();
+                auto c = std::make_shared<Clip>();
                 c->id = cs.id; c->name = cs.name; c->colour = cs.colour;
                 c->sampleRate = cs.sampleRate; c->startSample.store (cs.startSample);
                 c->buffer.makeCopyOf (cs.buffer);
                 c->buildPeaks();
-                t->clips.push_back (std::move (c));
+                list.push_back (std::move (c));
             }
+            t->clips.store (std::make_shared<const Track::ClipList> (std::move (list)));
             tracks.push_back (std::move (t));
         }
+        player.publishTracks (tracks);
         nextClipId = 1;
         for (auto& t : tracks)
-            for (auto& c : t->clips) nextClipId = juce::jmax (nextClipId, c->id + 1);
+            for (auto& c : *t->loadClips()) nextClipId = juce::jmax (nextClipId, c->id + 1);
         selectedId = -1; selectedIds.clear(); selectedTrack = s.selectedTrack;
         syncLaneHeights();
         updateTotalEnd();
@@ -848,16 +881,14 @@ public:
         double firstStart = std::numeric_limits<double>::max();
         for (auto& t : tracks)
         {
-            juce::ScopedLock sl (t->clipLock);
-            for (auto& c : t->clips)
+            for (auto& c : *t->loadClips())
                 if (selectedIds.count (c->id) > 0)
                     firstStart = juce::jmin (firstStart, c->startSample.load() / player.getRate());
         }
         if (firstStart == std::numeric_limits<double>::max()) return;
         for (auto& t : tracks)
         {
-            juce::ScopedLock sl (t->clipLock);
-            for (auto& c : t->clips)
+            for (auto& c : *t->loadClips())
             {
                 if (selectedIds.count (c->id) == 0) continue;
                 ClipboardClip cc;
@@ -874,17 +905,18 @@ public:
         pushUndo();
         const double atSec = snapTime (player.getPositionSeconds(), shiftHeld);
         Track& track = *tracks[(size_t) selectedTrack];
+        std::vector<std::shared_ptr<Clip>> fresh;
         for (auto& cc : clipboard)
         {
-            auto clip = std::make_unique<Clip>();
+            auto clip = std::make_shared<Clip>();
             clip->id = nextClipId++;
             clip->name = cc.name; clip->colour = cc.colour; clip->sampleRate = cc.sampleRate;
             clip->buffer.makeCopyOf (cc.buffer);
             clip->buildPeaks();
             clip->startSample.store ((int64_t) ((atSec + cc.offsetSec) * player.getRate()));
-            juce::ScopedLock sl (track.clipLock);
-            track.clips.push_back (std::move (clip));
+            fresh.push_back (std::move (clip));
         }
+        track.modifyClips ([&](auto& list) { for (auto& c : fresh) list.push_back (c); });
         updateTotalEnd();
         updateSize();
         repaint();
@@ -1009,8 +1041,7 @@ public:
                     g.drawLine ((float) x, (float) laneY, (float) x, (float) (laneY + lh), 1.0f);
                 }
             }
-            juce::ScopedLock sl (tracks[(size_t) i]->clipLock);
-            for (auto& c : tracks[(size_t) i]->clips) drawClip (g, *c, laneY, lh);
+            for (auto& c : *tracks[(size_t) i]->loadClips()) drawClip (g, *c, laneY, lh);
         }
         // Gridlines continue through the empty area below the last lane.
         const int lanesBottom = totalHeight();
@@ -1123,7 +1154,7 @@ public:
             if (ti >= 0) splitClipAt (ti, xToSeconds (e.x));
             return;
         }
-        Clip* hit = clipAt (e.x, e.y);
+        std::shared_ptr<Clip> hit = clipAt (e.x, e.y);
         if (hit != nullptr)
         {
             const double rate = player.getRate();
@@ -1159,10 +1190,9 @@ public:
             dragClips.clear();
             for (auto& t : tracks)
             {
-                juce::ScopedLock sl (t->clipLock);
-                for (auto& c : t->clips)
+                for (auto& c : *t->loadClips())
                     if (selectedIds.count (c->id) > 0)
-                        dragClips.push_back ({ c.get(), c->startSample.load() });
+                        dragClips.push_back ({ c, c->startSample.load() });
             }
             dragStartX = e.x;
             draggingClip = true;
@@ -1199,14 +1229,20 @@ public:
                 const int64_t ns = (int64_t) (t * rate);
                 const int64_t ce = trimStartSample + (int64_t) (trimClipTotal * rate / trimClip->sampleRate);
                 if (ns > trimStartSample && ns < ce - (int64_t) (0.05 * rate))
-                    trimClipLeft (*trimClip, ns);
+                {
+                    auto replacement = trimmedClipLeft (*trimClip, ns);
+                    if (replacement != nullptr) { replaceClip (selectedTrack, replacement); trimClip = replacement; }
+                }
             }
             else
             {
                 const int64_t ne = (int64_t) (t * rate);
                 const int64_t cs = trimStartSample;
                 if (ne > cs + (int64_t) (0.05 * rate))
-                    trimClipRight (*trimClip, ne);
+                {
+                    auto replacement = trimmedClipRight (*trimClip, ne);
+                    if (replacement != nullptr) { replaceClip (selectedTrack, replacement); trimClip = replacement; }
+                }
             }
             updateTotalEnd();
             repaint();
@@ -1268,7 +1304,7 @@ public:
         // Over the loop bar the cursor is a pencil: that strip edits loop points.
         if (e.y < kLoopBarH || loopDrag != LoopDrag::none) { setMouseCursor (pencilCursor()); return; }
         if (e.y < kLoopBarH + kRulerH || activeTool != Tool::Select) { setMouseCursor (juce::MouseCursor::NormalCursor); return; }
-        Clip* hit = clipAt (e.x, e.y);
+        std::shared_ptr<Clip> hit = clipAt (e.x, e.y);
         if (hit == nullptr) { setMouseCursor (juce::MouseCursor::NormalCursor); return; }
         const double rate = player.getRate();
         const int cx = secondsToX (hit->startSample.load() / rate);
@@ -1377,32 +1413,55 @@ public:
         repaint();
     }
 
-    // Trim a clip: left trims the front (drops buffer samples), right trims the end.
-    void trimClipLeft (Clip& clip, int64_t newStartSample)
+    // Trim a clip: returns a NEW clip with the trimmed audio (copy-on-write).
+    // The old clip stays untouched, so the audio thread can keep playing it
+    // from its snapshot while the UI swaps in the replacement.
+    std::shared_ptr<Clip> trimmedClipLeft (const Clip& clip, int64_t newStartSample)
     {
         const double rate = player.getRate();
         const int64_t cs = clip.startSample.load();
-        if (newStartSample <= cs) return;
+        if (newStartSample <= cs) return nullptr;
         const int dropClip = (int) ((newStartSample - cs) * clip.sampleRate / rate);
         const int total = clip.buffer.getNumSamples();
-        if (dropClip <= 0 || dropClip >= total) return;
+        if (dropClip <= 0 || dropClip >= total) return nullptr;
         const int kept = total - dropClip;
-        juce::AudioBuffer<float> nb (clip.buffer.getNumChannels(), kept);
-        for (int ch = 0; ch < nb.getNumChannels(); ++ch)
-            nb.copyFrom (ch, 0, clip.buffer, ch, dropClip, kept);
-        clip.buffer.makeCopyOf (nb);
-        clip.startSample.store (newStartSample);
-        clip.buildPeaks();
+        auto out = std::make_shared<Clip>();
+        out->id = clip.id; out->name = clip.name; out->colour = clip.colour;
+        out->sampleRate = clip.sampleRate;
+        out->buffer.setSize (clip.buffer.getNumChannels(), kept);
+        for (int ch = 0; ch < out->buffer.getNumChannels(); ++ch)
+            out->buffer.copyFrom (ch, 0, clip.buffer, ch, dropClip, kept);
+        out->startSample.store (newStartSample);
+        out->buildPeaks();
+        return out;
     }
-    void trimClipRight (Clip& clip, int64_t newEndSample)
+    std::shared_ptr<Clip> trimmedClipRight (const Clip& clip, int64_t newEndSample)
     {
         const double rate = player.getRate();
         const int64_t cs = clip.startSample.load();
         const int newLenClip = (int) ((newEndSample - cs) * clip.sampleRate / rate);
         const int total = clip.buffer.getNumSamples();
-        if (newLenClip <= 0 || newLenClip >= total) return;
-        clip.buffer.setSize (clip.buffer.getNumChannels(), newLenClip, true, false, false);
-        clip.truncatePeaks (newLenClip, total);
+        if (newLenClip <= 0 || newLenClip >= total) return nullptr;
+        auto out = std::make_shared<Clip>();
+        out->id = clip.id; out->name = clip.name; out->colour = clip.colour;
+        out->sampleRate = clip.sampleRate;
+        out->buffer.setSize (clip.buffer.getNumChannels(), newLenClip);
+        for (int ch = 0; ch < out->buffer.getNumChannels(); ++ch)
+            out->buffer.copyFrom (ch, 0, clip.buffer, ch, 0, newLenClip);
+        out->startSample.store (cs);
+        out->peaks = clip.peaks;
+        out->truncatePeaks (newLenClip, total);
+        return out;
+    }
+    // Swap a clip for its replacement in its track's list (matched by id).
+    void replaceClip (int trackIndex, std::shared_ptr<Clip> replacement)
+    {
+        if (replacement == nullptr || trackIndex < 0 || trackIndex >= (int) tracks.size()) return;
+        tracks[(size_t) trackIndex]->modifyClips ([&](auto& list)
+        {
+            for (auto& c : list)
+                if (c->id == replacement->id) { c = replacement; break; }
+        });
     }
 
     // Marquee: select every clip that overlaps the dragged rectangle.
@@ -1419,8 +1478,7 @@ public:
         {
             if (track0 >= 0 && ti < track0) continue;
             if (track1 >= 0 && ti > track1) continue;
-            juce::ScopedLock sl (tracks[(size_t) ti]->clipLock);
-            for (auto& c : tracks[(size_t) ti]->clips)
+            for (auto& c : *tracks[(size_t) ti]->loadClips())
             {
                 const double cs = c->startSample.load() / rate;
                 const double ce = c->getEndSample (rate) / rate;
@@ -1438,7 +1496,7 @@ public:
     {
         if (selectedId < 0) return;
         const double rate = player.getRate();
-        Clip* clip = findClip (selectedId);
+        std::shared_ptr<Clip> clip = findClip (selectedId);
         if (clip == nullptr) return;
         const double s = clip->startSample.load() / rate;
         const double e = clip->getEndSample (rate) / rate;
@@ -1447,14 +1505,14 @@ public:
         repaint();
     }
 
-    // Find a clip by id across all tracks (no lock held on return).
-    Clip* findClip (int id)
+    // Find a clip by id across all tracks. The shared_ptr keeps it alive
+    // after return, so the caller can use it safely.
+    std::shared_ptr<Clip> findClip (int id)
     {
         for (auto& t : tracks)
         {
-            juce::ScopedLock sl (t->clipLock);
-            for (auto& c : t->clips)
-                if (c->id == id) return c.get();
+            for (auto& c : *t->loadClips())
+                if (c->id == id) return c;
         }
         return nullptr;
     }
@@ -1552,7 +1610,7 @@ public:
             if (! file.existsAsFile()) continue;
             std::unique_ptr<juce::AudioFormatReader> reader (fm.createReaderFor (file));
             if (reader == nullptr) continue;
-            auto clip = std::make_unique<Clip>();
+            auto clip = std::make_shared<Clip>();
             clip->id = nextClipId++;
             clip->name = file.getFileNameWithoutExtension();
             clip->sampleRate = reader->sampleRate;
@@ -1564,10 +1622,7 @@ public:
             clip->startSample.store ((int64_t) (placeAt * player.getRate()));
             if (firstClipId < 0) { firstClipId = clip->id; firstStartSec = placeAt; }
             placeAt += lenSec + 0.1;
-            {
-                juce::ScopedLock sl (track.clipLock);
-                track.clips.push_back (std::move (clip));
-            }
+            track.modifyClips ([&](auto& list) { list.push_back (std::move (clip)); });
             updateTotalEnd();
         }
         updateSize();
@@ -1601,12 +1656,11 @@ public:
         for (int id : ids)
         {
             Track* owner = nullptr;
-            Clip* clip = nullptr;
+            std::shared_ptr<Clip> clip;
             for (auto& t : tracks)
             {
-                juce::ScopedLock sl (t->clipLock);
-                for (auto& c : t->clips)
-                    if (c->id == id) { owner = t.get(); clip = c.get(); }
+                for (auto& c : *t->loadClips())
+                    if (c->id == id) { owner = t.get(); clip = c; }
             }
             if (clip == nullptr || owner == nullptr) continue;
             const int64_t cs = clip->startSample.load();
@@ -1628,15 +1682,14 @@ public:
         const double snapped = snapTime (seconds, juce::ModifierKeys::getCurrentModifiers().isShiftDown());
         const int64_t cutPos = (int64_t) (snapped * rate);
         Track* owner = nullptr;
-        Clip* clip = nullptr;
+        std::shared_ptr<Clip> clip;
         {
             Track& track = *tracks[(size_t) trackIndex];
-            juce::ScopedLock sl (track.clipLock);
-            for (auto& c : track.clips)
+            for (auto& c : *track.loadClips())
             {
                 const int64_t cs = c->startSample.load();
                 const int64_t ce = c->getEndSample (rate);
-                if (cutPos > cs && cutPos < ce) { owner = &track; clip = c.get(); break; }
+                if (cutPos > cs && cutPos < ce) { owner = &track; clip = c; break; }
             }
         }
         if (clip == nullptr || owner == nullptr) return;
@@ -1650,10 +1703,24 @@ public:
 
     // Cut a clip into two at cutClipSamples (samples into the clip's buffer).
     // The right half starts at newStartSample (player sample rate).
+    // Cut a clip into two at cutClipSamples (samples into the clip's buffer).
+    // The right half starts at newStartSample (player sample rate).
+    // Copy-on-write: the left half is a NEW clip too, so the audio thread
+    // can keep playing the original from its snapshot.
     void splitClip (Track& owner, Clip& clip, int64_t cutClipSamples, int64_t newStartSample)
     {
         const int total = clip.buffer.getNumSamples();
-        auto right = std::make_unique<Clip>();
+        auto left = std::make_shared<Clip>();
+        left->id = clip.id; left->name = clip.name;
+        left->sampleRate = clip.sampleRate;
+        left->colour = clip.colour;
+        left->buffer.setSize (clip.buffer.getNumChannels(), (int) cutClipSamples);
+        for (int ch = 0; ch < clip.buffer.getNumChannels(); ++ch)
+            left->buffer.copyFrom (ch, 0, clip.buffer, ch, 0, (int) cutClipSamples);
+        left->startSample.store (clip.startSample.load());
+        left->peaks = clip.peaks;
+        left->truncatePeaks ((int) cutClipSamples, total);
+        auto right = std::make_shared<Clip>();
         right->id = nextClipId++;
         right->name = clip.name;
         right->sampleRate = clip.sampleRate;
@@ -1664,12 +1731,12 @@ public:
             right->buffer.copyFrom (ch, 0, clip.buffer, ch, (int) cutClipSamples, rightLen);
         right->startSample.store (newStartSample);
         right->buildPeaks();
+        owner.modifyClips ([&](auto& list)
         {
-            juce::ScopedLock sl (owner.clipLock);
-            clip.buffer.setSize (clip.buffer.getNumChannels(), (int) cutClipSamples, true, false, false);
-            clip.truncatePeaks ((int) cutClipSamples, total);
-            owner.clips.push_back (std::move (right));
-        }
+            for (auto& c : list)
+                if (c->id == clip.id) { c = left; break; }
+            list.push_back (std::move (right));
+        });
         updateTotalEnd();
         repaint();
     }
@@ -1680,10 +1747,12 @@ public:
         pushUndo();
         for (auto& t : tracks)
         {
-            juce::ScopedLock sl (t->clipLock);
-            t->clips.erase (std::remove_if (t->clips.begin(), t->clips.end(),
-                                            [&](const std::unique_ptr<Clip>& c) { return selectedIds.count (c->id) > 0; }),
-                            t->clips.end());
+            t->modifyClips ([&](auto& list)
+            {
+                list.erase (std::remove_if (list.begin(), list.end(),
+                                            [&](const std::shared_ptr<Clip>& c) { return selectedIds.count (c->id) > 0; }),
+                            list.end());
+            });
         }
         selectedId = -1;
         selectedIds.clear();
@@ -1698,23 +1767,22 @@ public:
         int64_t end = 0;
         for (auto& t : tracks)
         {
-            juce::ScopedLock sl (t->clipLock);
-            for (auto& c : t->clips) end = juce::jmax (end, c->getEndSample (rate));
+            for (auto& c : *t->loadClips()) end = juce::jmax (end, c->getEndSample (rate));
         }
         player.totalEnd.store (end);
     }
 
 private:
-    Clip* clipAt (int x, int y)
+    std::shared_ptr<Clip> clipAt (int x, int y)
     {
         const int ti = trackAtY (y);
         if (ti < 0) return nullptr;
         const double rate = player.getRate();
         Track& track = *tracks[(size_t) ti];
-        juce::ScopedLock sl (track.clipLock);
-        for (auto it = track.clips.rbegin(); it != track.clips.rend(); ++it)
+        auto list = track.loadClips();
+        for (auto it = list->rbegin(); it != list->rend(); ++it)
         {
-            Clip* c = it->get();
+            std::shared_ptr<Clip> c = *it;
             const int cx = secondsToX (c->startSample.load() / rate);
             const int cw = juce::jmax (2, secondsToX (c->getLengthSeconds()));
             if (x >= cx && x < cx + cw) return c;
@@ -1723,7 +1791,7 @@ private:
     }
 
     ClipPlayer& player;
-    std::vector<std::unique_ptr<Track>>& tracks;
+    std::vector<std::shared_ptr<Track>>& tracks;
     GlobalState& global;
     std::function<void (int)> onTrackSelect;
     std::function<void()> onStructureChanged;
@@ -1733,12 +1801,12 @@ private:
     int selectedTrack = -1;
     std::set<int> selectedIds;
     Tool activeTool = Tool::Select;
-    std::vector<std::pair<Clip*, int64_t>> dragClips;
+    std::vector<std::pair<std::shared_ptr<Clip>, int64_t>> dragClips;
     int dragStartX = 0;
     bool draggingClip = false;
     enum class TrimEdge { none, left, right };
     TrimEdge trimEdge = TrimEdge::none;
-    Clip* trimClip = nullptr;
+    std::shared_ptr<Clip> trimClip;
     int64_t trimStartSample = 0;
     int trimClipTotal = 0;
     bool trimming = false;
@@ -2401,7 +2469,7 @@ private:
 class MixerComponent : public juce::Component
 {
 public:
-    MixerComponent (std::vector<std::unique_ptr<Track>>& t, GlobalState& g)
+    MixerComponent (std::vector<std::shared_ptr<Track>>& t, GlobalState& g)
         : tracks (t), global (g)
     {
     }
@@ -2452,7 +2520,7 @@ public:
     }
 
 private:
-    std::vector<std::unique_ptr<Track>>& tracks;
+    std::vector<std::shared_ptr<Track>>& tracks;
     GlobalState& global;
     std::vector<std::unique_ptr<MixerStripComponent>> strips;
     std::unique_ptr<MixerStripComponent> mainStrip;
@@ -2541,7 +2609,7 @@ public:
     std::function<void (int)> onSelectTrack;
     std::function<void()> onTrackRenamed;
 
-    TracksAreaComponent (TimelineComponent& tl, std::vector<std::unique_ptr<Track>>& t)
+    TracksAreaComponent (TimelineComponent& tl, std::vector<std::shared_ptr<Track>>& t)
         : timeline (tl), tracks (t)
     {
         addButton.setButtonText ("+");
@@ -2632,7 +2700,7 @@ private:
     }
 
     TimelineComponent& timeline;
-    std::vector<std::unique_ptr<Track>>& tracks;
+    std::vector<std::shared_ptr<Track>>& tracks;
     juce::TextButton addButton;
     juce::Viewport timelineViewport;
     std::vector<std::unique_ptr<TrackStripComponent>> strips;
@@ -2653,7 +2721,7 @@ public:
                       transport (clipPlayer, globalState, [this] { toggleBrowser(); }, [this] { toggleMixer(); }),
                       mixer (tracks, globalState)
     {
-        clipPlayer.setTracks (&tracks);
+        clipPlayer.publishTracks (tracks);
         clipPlayer.setGlobalState (&globalState);
         selectButton.setClickingTogglesState (true);
         razorButton.setClickingTogglesState (true);
@@ -2720,9 +2788,10 @@ public:
 
     void addTrack()
     {
-        auto track = std::make_unique<Track>();
+        auto track = std::make_shared<Track>();
         track->name = nextTrackName();
         tracks.push_back (std::move (track));
+        clipPlayer.publishTracks (tracks);
         tracksArea.rebuildStrips();
         mixer.rebuild();
         selectTrack ((int) tracks.size() - 1);
@@ -2776,6 +2845,7 @@ public:
         if (selectedTrack < 0 || selectedTrack >= (int) tracks.size()) return;
         timeline.pushUndo();
         tracks.erase (tracks.begin() + selectedTrack);
+        clipPlayer.publishTracks (tracks);
         if (tracks.empty())
         {
             addTrack();
@@ -2876,11 +2946,11 @@ public:
                 if (s.muted.load() || (anySolo && ! s.solo.load())) continue;
                 temp.clear();
                 {
-                    juce::ScopedLock sl (track.clipLock);
+                    auto clipList = track.loadClips();
                     for (int n = 0; n < numSamples; ++n)
                     {
                         const int64_t tt = startSample + blockStart + n;
-                        for (auto& c : track.clips)
+                        for (auto& c : *clipList)
                         {
                             const int64_t cs = c->startSample.load();
                             const int64_t ce = c->getEndSample (rate);
@@ -3124,7 +3194,7 @@ public:
 private:
     juce::AudioDeviceManager deviceManager;
     GlobalState globalState;
-    std::vector<std::unique_ptr<Track>> tracks;
+    std::vector<std::shared_ptr<Track>> tracks;
     ClipPlayer clipPlayer;
     juce::AudioSourcePlayer sourcePlayer;
     TimelineComponent timeline;
@@ -3177,7 +3247,7 @@ class SimpleDAWApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "SimpleDAW"; }
-    const juce::String getApplicationVersion() override { return "2.3.1"; }
+    const juce::String getApplicationVersion() override { return "2.3.2"; }
     bool moreThanOneInstanceAllowed() override { return true; }
 
     void initialise (const juce::String&) override

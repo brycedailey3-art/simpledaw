@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(SimpleDAW VERSION 2.3.1)
+project(SimpleDAW VERSION 2.3.2)
 
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(FetchContent)
@@ -15,7 +15,7 @@ FetchContent_MakeAvailable(JUCE)
 
 juce_add_gui_app(SimpleDAW
     PRODUCT_NAME "SimpleDAW"
-    VERSION 2.3.1
+    VERSION 2.3.2
     COMPANY_NAME "j5002")
 
 juce_generate_juce_header(SimpleDAW)

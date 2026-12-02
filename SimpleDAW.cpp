@@ -1,4 +1,4 @@
-// SimpleDAW v3.2.1 - multi-track audio editor.
+// SimpleDAW v3.2.2 - multi-track audio editor.
 // Drag audio files from Explorer onto any track lane or track header.
 // Tools (top bar, Studio One style): Select (pointer), Razor (splits a clip
 // where you click), Pencil (draws MIDI regions — regions come later, the tool
@@ -81,6 +81,7 @@ static juce::StringArray getRecentSongFiles()
 }
 static void addRecentSongFile (const juce::File& file)
 {
+    if (file == juce::File()) return;
     auto list = getRecentSongFiles();
     list.removeString (file.getFullPathName());
     list.insert (0, file.getFullPathName());
@@ -4958,7 +4959,12 @@ public:
         selectTrack (0);
         resized();
         repaint();
-        projectFile = useAsProjectFile == juce::File() ? file : useAsProjectFile;
+        // Untitled recovery (or opening the untitled autosave directly):
+        // do not adopt the autosave as the project file — leave it empty
+        // so Save goes to Save As instead of writing into the autosave
+        // and then deleting it (see saveProjectToFile).
+        projectFile = useAsProjectFile != juce::File() ? useAsProjectFile
+                      : (file == getUntitledAutosaveFile() ? juce::File() : file);
         // Recover path (useAsProjectFile set): the file is the autosave, not
         // the song. Leave the fingerprints alone, so the song reads dirty
         // and closeSong prompts to save instead of deleting the autosave —
@@ -5090,11 +5096,12 @@ public:
             // offered itself again on the start page. Delete it in every
             // case: the autosave is spent once the song is closed.
             getAutosaveFileFor (projectFile).deleteFile();
-            // Untitled recovery: the autosave IS the project file (there is
-            // no separate song file), so delete that too — but only on
-            // "Don't save" (still dirty), never after a save.
-            if (isDirty() && projectFile == getUntitledAutosaveFile())
-                projectFile.deleteFile();
+            // Untitled recovery (or a fresh never-saved song): there is no
+            // project file, so the autosave is the only copy — delete it
+            // on "Don't save" (still dirty), never after a save.
+            if (isDirty() && (projectFile == getUntitledAutosaveFile()
+                               || projectFile == juce::File()))
+                getUntitledAutosaveFile().deleteFile();
             if (onRequestCloseSong != nullptr) onRequestCloseSong();
         });
     }
@@ -6347,7 +6354,7 @@ class SimpleDAWApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "SimpleDAW"; }
-    const juce::String getApplicationVersion() override { return "3.2.1"; }
+    const juce::String getApplicationVersion() override { return "3.2.2"; }
     bool moreThanOneInstanceAllowed() override { return true; }
 
     void initialise (const juce::String&) override

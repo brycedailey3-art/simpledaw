@@ -1,4 +1,4 @@
-// SimpleDAW v2.4.0 - multi-track audio editor.
+// SimpleDAW v3.0.0 - multi-track audio editor.
 // Drag audio files from Explorer onto any track lane or track header.
 // Tools (top bar, Studio One style): Select (pointer), Razor (splits a clip
 // where you click), Delete. '+' adds a track at once, no dialog.
@@ -211,6 +211,7 @@ struct Clip
     juce::AudioBuffer<float> buffer;
     double sampleRate = 44100.0;
     std::atomic<int64_t> startSample { 0 };
+    std::atomic<float> fadeInSec { 0.0f }, fadeOutSec { 0.0f }; // corner fade handles, seconds
     juce::Colour colour { juce::Colours::steelblue };
     std::vector<std::pair<float, float>> peaks; // min/max per bucket, fixed size
     int numPeaksUsed = 1024;
@@ -253,6 +254,27 @@ struct Clip
         numPeaksUsed = juce::jmax (1, (int) ((int64_t) keptSamples * 1024 / originalTotal));
     }
 };
+
+// Fade gain at a position inside a clip (position in the clip's own samples).
+// Used by live playback and by the offline mixdown, so both hear the fades.
+inline float clipFadeGain (const Clip& c, double srcPos)
+{
+    const double total = (double) c.buffer.getNumSamples();
+    float g = 1.0f;
+    const float fi = c.fadeInSec.load();
+    if (fi > 0.0f)
+    {
+        const double fiSamples = (double) fi * c.sampleRate;
+        if (fiSamples > 0.0 && srcPos < fiSamples) g *= (float) (srcPos / fiSamples);
+    }
+    const float fo = c.fadeOutSec.load();
+    if (fo > 0.0f)
+    {
+        const double foSamples = (double) fo * c.sampleRate;
+        if (foSamples > 0.0 && srcPos > total - foSamples) g *= (float) ((total - srcPos) / foSamples);
+    }
+    return g;
+}
 
 //==============================================================================
 class ClipPlayer : public juce::AudioSource
@@ -375,11 +397,12 @@ public:
                         if (i0 < 0 || i0 >= total) continue;
                         const double frac = srcPos - i0;
                         const int i1 = juce::jmin (i0 + 1, total - 1);
+                        const float fg = clipFadeGain (*c, srcPos);
                         for (int ch = 0; ch < numChans; ++ch)
                         {
                             const int srcCh = juce::jmin (ch, c->buffer.getNumChannels() - 1);
                             const float* d = c->buffer.getReadPointer (srcCh);
-                            tempBuffer.addSample (ch, n, d[i0] + (float) (frac * (d[i1] - d[i0])));
+                            tempBuffer.addSample (ch, n, (d[i0] + (float) (frac * (d[i1] - d[i0]))) * fg);
                         }
                     }
                 }
@@ -645,6 +668,13 @@ class TrackStripComponent : public juce::Component,
 public:
     std::function<void()> onSelect;
     std::function<void (const juce::String&)> onRename;
+    std::function<void (int)> onReorderTo; // target track index
+    std::function<int (int)> onTrackIndexAtY; // y in TracksArea -> track index
+    std::function<void (juce::Point<int>)> onTrackMenu; // screen position
+    int trackIndex = -1;
+    int dragStartY = 0, dragTarget = -1;
+    bool reorderDragging = false;
+    void startRename() { nameLabel.showEditor(); }
 
     TrackStripComponent (TrackState& s) : state (s), meter (s.trackPeak)
     {
@@ -706,9 +736,30 @@ public:
     void setNameText (const juce::String& n) { nameLabel.setText (n, juce::dontSendNotification); }
     void setSelected (bool v) { selected = v; repaint(); }
 
-    void mouseDown (const juce::MouseEvent&) override
+    void mouseDown (const juce::MouseEvent& e) override
     {
+        if (e.mods.isRightButtonDown())
+        {
+            if (onSelect != nullptr) onSelect();
+            if (onTrackMenu != nullptr) onTrackMenu (e.getScreenPosition());
+            return;
+        }
         if (onSelect != nullptr) onSelect();
+        dragStartY = e.y;
+        reorderDragging = false;
+        dragTarget = -1;
+    }
+    void mouseDrag (const juce::MouseEvent& e) override
+    {
+        if (! reorderDragging && std::abs (e.y - dragStartY) > 4) reorderDragging = true;
+        if (reorderDragging && onTrackIndexAtY != nullptr)
+            dragTarget = onTrackIndexAtY (getY() + e.y);
+    }
+    void mouseUp (const juce::MouseEvent&) override
+    {
+        if (reorderDragging && onReorderTo != nullptr && dragTarget >= 0)
+            onReorderTo (dragTarget);
+        reorderDragging = false;
     }
 
     void timerCallback() override
@@ -797,6 +848,62 @@ private:
 };
 
 //==============================================================================
+// Rename window for a clip: a text field + OK/Cancel, async
+// (JUCE modal loops are off on Linux, so no modal dialogs).
+class ClipRenameWindow : public juce::DocumentWindow
+{
+public:
+    ClipRenameWindow (const juce::String& currentName, std::function<void (const juce::String&)> onOk)
+        : DocumentWindow ("Rename clip", juce::Colour (0xff232629), DocumentWindow::allButtons),
+          onRename (std::move (onOk))
+    {
+        auto* content = new RenameContent (currentName);
+        content->onAccept = [this, content] { if (onRename != nullptr) onRename (content->nameEditor.getText()); setVisible (false); };
+        content->onCancel = [this] { setVisible (false); };
+        setContentOwned (content, true);
+        setResizable (false, false);
+        centreWithSize (320, 110);
+        setVisible (true);
+    }
+    void closeButtonPressed() override { setVisible (false); }
+private:
+    struct RenameContent : public juce::Component, public juce::Button::Listener
+    {
+        juce::TextEditor nameEditor;
+        juce::TextButton okButton, cancelButton;
+        std::function<void()> onAccept, onCancel;
+        RenameContent (const juce::String& currentName)
+        {
+            nameEditor.setText (currentName, juce::dontSendNotification);
+            nameEditor.selectAll();
+            addAndMakeVisible (nameEditor);
+            okButton.setButtonText ("OK");
+            okButton.addListener (this);
+            addAndMakeVisible (okButton);
+            cancelButton.setButtonText ("Cancel");
+            cancelButton.addListener (this);
+            addAndMakeVisible (cancelButton);
+        }
+        void resized() override
+        {
+            auto area = getLocalBounds().reduced (10);
+            nameEditor.setBounds (area.removeFromTop (28));
+            area.removeFromTop (8);
+            auto row = area.removeFromTop (28);
+            okButton.setBounds (row.removeFromRight (80));
+            row.removeFromRight (8);
+            cancelButton.setBounds (row.removeFromRight (80));
+        }
+        void buttonClicked (juce::Button* b) override
+        {
+            if (b == &okButton && onAccept != nullptr) onAccept();
+            else if (b == &cancelButton && onCancel != nullptr) onCancel();
+        }
+    };
+    std::function<void (const juce::String&)> onRename;
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ClipRenameWindow)
+};
+
 class TimelineComponent : public juce::Component,
                           public juce::FileDragAndDropTarget
 {
@@ -859,6 +966,7 @@ public:
         return h;
     }
     void setOnTrackSelect (std::function<void (int)> cb) { onTrackSelect = std::move (cb); }
+    void setOnTrackMenu (std::function<void (int, juce::Point<int>)> cb) { onTrackMenu = std::move (cb); }
     void setOnStructureChanged (std::function<void()> cb) { onStructureChanged = std::move (cb); }
     void setOnDeleteTrack (std::function<void()> cb) { onDeleteTrack = std::move (cb); }
 
@@ -873,6 +981,9 @@ public:
 
     // Grid snap: steps are fractions of a bar (1/4, 1/8, 1/16, 1/32).
     void setSnapDivision (int d) { snapDivision = juce::jlimit (4, 32, d); repaint(); }
+    void setSnapEnabled (bool e) { snapEnabled = e; repaint(); }
+    bool isSnapEnabled() const { return snapEnabled; }
+    int allocateClipId() { return nextClipId++; }
     double snapStepSeconds() const
     {
         const double beatSec = 60.0 / global.tempoBpm.load();
@@ -894,6 +1005,7 @@ public:
         juce::Colour colour { juce::Colours::steelblue };
         double sampleRate = 44100.0;
         int64_t startSample = 0;
+        float fadeInSec = 0.0f, fadeOutSec = 0.0f;
         juce::AudioBuffer<float> buffer;
     };
     struct InsertSnap
@@ -937,6 +1049,7 @@ public:
                 ClipSnap cs;
                 cs.id = c->id; cs.name = c->name; cs.colour = c->colour;
                 cs.sampleRate = c->sampleRate; cs.startSample = c->startSample.load();
+                cs.fadeInSec = c->fadeInSec.load(); cs.fadeOutSec = c->fadeOutSec.load();
                 cs.buffer.makeCopyOf (c->buffer);
                 ts.clips.push_back (std::move (cs));
             }
@@ -990,6 +1103,7 @@ public:
                 auto c = std::make_shared<Clip>();
                 c->id = cs.id; c->name = cs.name; c->colour = cs.colour;
                 c->sampleRate = cs.sampleRate; c->startSample.store (cs.startSample);
+                c->fadeInSec.store (cs.fadeInSec); c->fadeOutSec.store (cs.fadeOutSec);
                 c->buffer.makeCopyOf (cs.buffer);
                 c->buildPeaks();
                 list.push_back (std::move (c));
@@ -1135,7 +1249,10 @@ public:
         pxPerSec = juce::jlimit (10.0, 600.0, v);
         updateSize();
         repaint();
+        if (onZoomChanged != nullptr) onZoomChanged (pxPerSec);
     }
+    double getPixelsPerSecond() const { return pxPerSec; }
+    void setOnZoomChanged (std::function<void (double)> cb) { onZoomChanged = std::move (cb); }
     double xToSeconds (int x) const { return x / pxPerSec; }
     int secondsToX (double s) const { return (int) std::llround (s * pxPerSec); }
     double totalSeconds() const { return player.totalEnd.load() / player.getRate(); }
@@ -1306,6 +1423,22 @@ public:
         g.setColour (juce::Colours::white);
         g.setFont (12.0f);
         g.drawText (clip.name, r.reduced (4, 4), juce::Justification::topLeft, true);
+        // Fade handles: diagonal lines at the top corners, with a small
+        // square at each fade end. Drag the top corners to change them.
+        const float fi = clip.fadeInSec.load();
+        if (fi > 0.0f)
+        {
+            const int fx = x + secondsToX (fi);
+            g.drawLine ((float) x, (float) (laneY + laneH - 1), (float) fx, (float) laneY, 1.5f);
+            g.fillRect (fx - 3, laneY + 1, 6, 6);
+        }
+        const float fo = clip.fadeOutSec.load();
+        if (fo > 0.0f)
+        {
+            const int fx = x + w - secondsToX (fo);
+            g.drawLine ((float) (x + w), (float) (laneY + laneH - 1), (float) fx, (float) laneY, 1.5f);
+            g.fillRect (fx - 3, laneY + 1, 6, 6);
+        }
     }
 
     // Pencil cursor for the loop bar (JUCE has no built-in pencil cursor).
@@ -1340,6 +1473,24 @@ public:
         if (e.y < kLoopBarH + kRulerH) { rulerMouseDown (e); return; }
         const int ti = trackAtY (e.y);
         if (ti >= 0 && onTrackSelect != nullptr) onTrackSelect (ti);
+        // Right-click: clip menu on a clip, track menu on an empty lane.
+        if (e.mods.isRightButtonDown())
+        {
+            std::shared_ptr<Clip> hit = clipAt (e.x, e.y);
+            if (hit != nullptr)
+            {
+                if (selectedIds.count (hit->id) == 0) { selectedIds = { hit->id }; selectedId = hit->id; }
+                selectedTrack = ti;
+                repaint();
+                showClipMenu (hit, ti, e.getScreenPosition());
+            }
+            else if (ti >= 0)
+            {
+                selectedTrack = ti;
+                if (onTrackMenu != nullptr) onTrackMenu (ti, e.getScreenPosition());
+            }
+            return;
+        }
         // Lane divider: drag the bottom edge of a lane to resize its height.
         if (ti >= 0)
         {
@@ -1363,6 +1514,20 @@ public:
             const double rate = player.getRate();
             const int cx = secondsToX (hit->startSample.load() / rate);
             const int cw = juce::jmax (2, secondsToX (hit->getLengthSeconds()));
+            // Clip fade handle: top corners of the clip drag the fade in/out.
+            const int clipTop = laneYForTrack (ti);
+            if (clipTop >= 0 && e.y - clipTop <= 10
+                && (std::abs (e.x - cx) <= 10 || std::abs (e.x - (cx + cw)) <= 10))
+            {
+                if (selectedIds.count (hit->id) == 0) { selectedIds = { hit->id }; selectedId = hit->id; }
+                selectedTrack = ti;
+                fadeClip = hit;
+                fadeIsIn = (std::abs (e.x - cx) <= 10);
+                fading = true;
+                beginEdit();
+                repaint();
+                return;
+            }
             // Clip edge: drag to trim.
             if (std::abs (e.x - cx) <= 6 || std::abs (e.x - (cx + cw)) <= 6)
             {
@@ -1374,6 +1539,21 @@ public:
                 trimClipTotal = hit->buffer.getNumSamples();
                 trimming = true;
                 beginEdit();
+                repaint();
+                return;
+            }
+            // Alt-drag: copy the clip, then drag the copy.
+            if (e.mods.isAltDown())
+            {
+                selectedIds = { hit->id };
+                selectedId = hit->id;
+                selectedTrack = ti;
+                beginEdit();
+                auto copy = copyClipInPlace (hit, ti);
+                if (copy == nullptr) { cancelEdit(); return; }
+                dragClips = { { copy, copy->startSample.load() } };
+                dragStartX = e.x;
+                draggingClip = true;
                 repaint();
                 return;
             }
@@ -1421,6 +1601,19 @@ public:
         if (heightDragTrack >= 0)
         {
             setLaneHeight (heightDragTrack, heightDragStartH + (e.y - heightDragStartY));
+            return;
+        }
+        if (fading && fadeClip != nullptr)
+        {
+            const double rate = player.getRate();
+            const double clipLen = fadeClip->getLengthSeconds();
+            const double t = xToSeconds (e.x);
+            const double startSec = fadeClip->startSample.load() / rate;
+            double f = fadeIsIn ? (t - startSec) : (startSec + clipLen - t);
+            f = juce::jlimit (0.0, clipLen * 0.5, f);
+            if (fadeIsIn) fadeClip->fadeInSec.store ((float) f);
+            else fadeClip->fadeOutSec.store ((float) f);
+            repaint();
             return;
         }
         if (trimming && trimClip != nullptr)
@@ -1487,8 +1680,10 @@ public:
             repaint();
         }
         if (heightDragTrack >= 0) { heightDragTrack = -1; repaint(); }
-        if (trimming || draggingClip) commitEdit();
+        if (trimming || draggingClip || fading) commitEdit();
         trimming = false;
+        fading = false;
+        fadeClip = nullptr;
         trimClip = nullptr;
         trimEdge = TrimEdge::none;
         draggingClip = false;
@@ -1512,7 +1707,10 @@ public:
         const double rate = player.getRate();
         const int cx = secondsToX (hit->startSample.load() / rate);
         const int cw = juce::jmax (2, secondsToX (hit->getLengthSeconds()));
-        if (std::abs (e.x - cx) <= 6 || std::abs (e.x - (cx + cw)) <= 6)
+        const int ti = trackAtY (e.y);
+        const bool fadeZone = ti >= 0 && e.y - laneYForTrack (ti) <= 10
+            && (std::abs (e.x - cx) <= 10 || std::abs (e.x - (cx + cw)) <= 10);
+        if (std::abs (e.x - cx) <= 6 || std::abs (e.x - (cx + cw)) <= 6 || fadeZone)
             setMouseCursor (juce::MouseCursor::LeftRightResizeCursor);
         else
             setMouseCursor (juce::MouseCursor::NormalCursor);
@@ -1635,6 +1833,9 @@ public:
         for (int ch = 0; ch < out->buffer.getNumChannels(); ++ch)
             out->buffer.copyFrom (ch, 0, clip.buffer, ch, dropClip, kept);
         out->startSample.store (newStartSample);
+        const double dropSec = (double) dropClip / clip.sampleRate;
+        out->fadeInSec.store (juce::jmax (0.0f, clip.fadeInSec.load() - (float) dropSec));
+        out->fadeOutSec.store (clip.fadeOutSec.load());
         out->buildPeaks();
         return out;
     }
@@ -1652,6 +1853,9 @@ public:
         for (int ch = 0; ch < out->buffer.getNumChannels(); ++ch)
             out->buffer.copyFrom (ch, 0, clip.buffer, ch, 0, newLenClip);
         out->startSample.store (cs);
+        const double cutSec = clip.getLengthSeconds() - (double) newLenClip / clip.sampleRate;
+        out->fadeInSec.store (clip.fadeInSec.load());
+        out->fadeOutSec.store (juce::jmax (0.0f, clip.fadeOutSec.load() - (float) cutSec));
         out->peaks = clip.peaks;
         out->truncatePeaks (newLenClip, total);
         return out;
@@ -1721,8 +1925,23 @@ public:
     }
 
     // Mouse wheel scrolls the timeline horizontally.
-    void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails& wheel) override
+    void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) override
     {
+        if (e.mods.isCtrlDown() || e.mods.isCommandDown())
+        {
+            // Ctrl+scroll zooms, keeping the time under the cursor fixed.
+            const double secondsUnderCursor = xToSeconds (e.x);
+            const double factor = wheel.deltaY > 0.0f ? 1.15 : (1.0 / 1.15);
+            setPixelsPerSecond (pxPerSec * factor);
+            if (auto* vp = findParentComponentOfClass<juce::Viewport>())
+            {
+                const int oldViewX = vp->getViewPositionX();
+                const int newX = secondsToX (secondsUnderCursor);
+                const int maxX = juce::jmax (0, getWidth() - vp->getViewWidth());
+                vp->setViewPosition (juce::jlimit (0, maxX, newX - e.x + oldViewX), 0);
+            }
+            return;
+        }
         if (auto* vp = findParentComponentOfClass<juce::Viewport>())
         {
             const int dx = (int) (-(wheel.deltaY + wheel.deltaX) * 80.0f);
@@ -1773,6 +1992,11 @@ public:
         if (kc == 's' || kc == 'S')
         {
             splitSelectedAtPlayhead();
+            return true;
+        }
+        if (kc == 'g' || kc == 'G')
+        {
+            groupSelectedClips();
             return true;
         }
         if (kc == 'c' || kc == 'C')
@@ -1874,6 +2098,146 @@ public:
             if (cutClipSamples <= 0 || cutClipSamples >= total) continue;
             splitClip (*owner, *clip, cutClipSamples, ph);
         }
+    }
+
+    // Copy a clip's audio into a new clip (new id, same name/colour/fades).
+    std::shared_ptr<Clip> cloneClip (const std::shared_ptr<Clip>& clip)
+    {
+        if (clip == nullptr) return nullptr;
+        auto copy = std::make_shared<Clip>();
+        copy->id = nextClipId++;
+        copy->name = clip->name;
+        copy->colour = clip->colour;
+        copy->sampleRate = clip->sampleRate;
+        copy->buffer.makeCopyOf (clip->buffer);
+        copy->fadeInSec.store (clip->fadeInSec.load());
+        copy->fadeOutSec.store (clip->fadeOutSec.load());
+        copy->buildPeaks();
+        return copy;
+    }
+    // Alt-drag copy: same position as the original.
+    std::shared_ptr<Clip> copyClipInPlace (const std::shared_ptr<Clip>& clip, int trackIndex)
+    {
+        if (clip == nullptr || trackIndex < 0 || trackIndex >= (int) tracks.size()) return nullptr;
+        auto copy = cloneClip (clip);
+        if (copy == nullptr) return nullptr;
+        copy->startSample.store (clip->startSample.load());
+        tracks[(size_t) trackIndex]->modifyClips ([&] (auto& list) { list.push_back (copy); });
+        return copy;
+    }
+    // Menu duplicate: right after the original.
+    std::shared_ptr<Clip> duplicateClip (const std::shared_ptr<Clip>& clip, int trackIndex)
+    {
+        if (clip == nullptr || trackIndex < 0 || trackIndex >= (int) tracks.size()) return nullptr;
+        auto copy = cloneClip (clip);
+        if (copy == nullptr) return nullptr;
+        copy->startSample.store (clip->getEndSample (player.getRate()));
+        tracks[(size_t) trackIndex]->modifyClips ([&] (auto& list) { list.push_back (copy); });
+        updateTotalEnd();
+        return copy;
+    }
+    // G: group the selected clips on each track into one long clip,
+    // filling the gaps between them with silence.
+    void groupSelectedClips()
+    {
+        if (selectedIds.size() < 2) return;
+        pushUndo();
+        const double rate = player.getRate();
+        std::set<int> newSelected;
+        for (auto& t : tracks)
+        {
+            std::vector<std::shared_ptr<Clip>> sel;
+            for (auto& c : *t->loadClips())
+                if (selectedIds.count (c->id) > 0) sel.push_back (c);
+            if (sel.size() < 2) continue;
+            std::sort (sel.begin(), sel.end(), [] (const auto& a, const auto& b)
+                       { return a->startSample.load() < b->startSample.load(); });
+            const int64_t ns = sel.front()->startSample.load();
+            const int64_t ne = sel.back()->getEndSample (rate);
+            const double groupRate = sel.front()->sampleRate;
+            const int64_t newLen = (int64_t) std::llround ((ne - ns) * groupRate / rate);
+            if (newLen <= 0) continue;
+            auto grouped = std::make_shared<Clip>();
+            grouped->id = nextClipId++;
+            grouped->name = sel.front()->name;
+            grouped->colour = sel.front()->colour;
+            grouped->sampleRate = groupRate;
+            grouped->startSample.store (ns);
+            grouped->buffer.setSize (2, (int) juce::jmax<int64_t> (1, newLen));
+            grouped->buffer.clear();
+            for (auto& c : sel)
+            {
+                const int64_t off = (int64_t) std::llround ((c->startSample.load() - ns) * groupRate / rate);
+                const int total = c->buffer.getNumSamples();
+                const int srcChans = c->buffer.getNumChannels();
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    const int srcCh = (srcChans == 1) ? 0 : juce::jmin (ch, srcChans - 1);
+                    const float* d = c->buffer.getReadPointer (srcCh);
+                    float* out = grouped->buffer.getWritePointer (ch);
+                    for (int n = 0; n < total; ++n)
+                    {
+                        const int64_t dest = off + (int64_t) std::llround ((double) n * groupRate / c->sampleRate);
+                        if (dest >= 0 && dest < newLen) out[dest] += d[n];
+                    }
+                }
+            }
+            grouped->buildPeaks();
+            t->modifyClips ([&] (auto& list)
+            {
+                list.erase (std::remove_if (list.begin(), list.end(),
+                    [&] (const auto& c) { return selectedIds.count (c->id) > 0; }), list.end());
+                list.push_back (grouped);
+            });
+            newSelected.insert (grouped->id);
+        }
+        if (! newSelected.empty())
+        {
+            selectedIds = newSelected;
+            selectedId = *newSelected.begin();
+        }
+        updateTotalEnd();
+        repaint();
+    }
+    // Right-click menu on a clip: split, duplicate, group, rename, delete.
+    void showClipMenu (std::shared_ptr<Clip> hit, int trackIndex, juce::Point<int> screenPos)
+    {
+        juce::PopupMenu menu;
+        const double rate = player.getRate();
+        const int64_t ph = player.playhead.load();
+        const int64_t cs = hit->startSample.load();
+        const int64_t ce = hit->getEndSample (rate);
+        if (ph > cs && ph < ce)
+            menu.addItem (1, "Split at playhead (S)");
+        menu.addItem (2, "Duplicate");
+        if (selectedIds.size() > 1)
+            menu.addItem (3, "Group selected (G)");
+        menu.addItem (4, "Rename...");
+        menu.addSeparator();
+        menu.addItem (5, "Delete");
+        menu.showMenuAsync (juce::PopupMenu::Options().withTargetScreenArea (juce::Rectangle<int> (screenPos.x, screenPos.y, 1, 1)),
+            [this, hit, trackIndex] (int result)
+            {
+                if (result == 1) splitSelectedAtPlayhead();
+                else if (result == 2) { pushUndo(); duplicateClip (hit, trackIndex); repaint(); }
+                else if (result == 3) groupSelectedClips();
+                else if (result == 4) openClipRename (hit);
+                else if (result == 5) deleteSelected();
+            });
+    }
+    void openClipRename (std::shared_ptr<Clip> clip)
+    {
+        if (clip == nullptr) return;
+        renameWindow = std::make_unique<ClipRenameWindow> (clip->name, [this, clip] (const juce::String& n)
+        {
+            if (n.isNotEmpty() && n != clip->name)
+            {
+                pushUndo();
+                clip->name = n;
+                repaint();
+            }
+        });
+        renameWindow->toFront (true);
     }
 
     // Razor tool: split the clip under the click on the given track, at the
@@ -1999,6 +2363,9 @@ private:
     std::function<void (int)> onTrackSelect;
     std::function<void()> onStructureChanged;
     std::function<void()> onDeleteTrack;
+    std::function<void (double)> onZoomChanged;
+    std::function<void (int, juce::Point<int>)> onTrackMenu;
+    std::unique_ptr<ClipRenameWindow> renameWindow;
     double pxPerSec = 100.0;
     int selectedId = -1;
     int selectedTrack = -1;
@@ -2013,6 +2380,9 @@ private:
     int64_t trimStartSample = 0;
     int trimClipTotal = 0;
     bool trimming = false;
+    bool fading = false;
+    std::shared_ptr<Clip> fadeClip;
+    bool fadeIsIn = true;
     juce::Rectangle<int> marqueeRect;
     bool marqueeActive = false;
     int marqueeAnchorX = 0, marqueeAnchorY = 0;
@@ -2189,12 +2559,6 @@ public:
 
         metronomeButton.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xff4a90d9));
 
-        timeDisplay.setFont (juce::Font (20.0f, juce::Font::bold));
-        timeDisplay.setJustificationType (juce::Justification::centred);
-        timeDisplay.setColour (juce::Label::backgroundColourId, juce::Colour (0xff14161a));
-        timeDisplay.setColour (juce::Label::textColourId, juce::Colours::white);
-        addAndMakeVisible (timeDisplay);
-
         tempoCaption.setText ("Tempo", juce::dontSendNotification);
         tempoCaption.setFont (10.0f);
         tempoCaption.setJustificationType (juce::Justification::centred);
@@ -2246,7 +2610,7 @@ public:
         browserButton.setBounds (area.removeFromRight (84).reduced (2));
         mixerButton.setBounds (area.removeFromRight (84).reduced (2));
         // Centre the transport group; the Browser button stays at the right.
-        const int groupW = 44 + 44 + 44 + 48 + 44 + 48 + 56 + 180 + 84 + 140;
+        const int groupW = 44 + 44 + 44 + 48 + 44 + 48 + 56 + 84 + 140;
         auto group = area.withWidth (juce::jmin (groupW, area.getWidth()));
         group.setX (area.getX() + (area.getWidth() - group.getWidth()) / 2);
         auto btn = [&] (juce::Button& b, int w) { b.setBounds (group.removeFromLeft (w).reduced (2)); };
@@ -2257,7 +2621,6 @@ public:
         btn (fastForwardButton, 44);
         btn (loopButton, 48);
         btn (metronomeButton, 56);
-        timeDisplay.setBounds (group.removeFromLeft (180).reduced (2));
         auto tempoCol = group.removeFromLeft (84);
         tempoCaption.setBounds (tempoCol.removeFromTop (14));
         tempoLabel.setBounds (tempoCol);
@@ -2281,7 +2644,37 @@ public:
             if (player.isPlaying()) player.stop(); else player.start();
         }
         else if (b == &loopButton) player.toggleLoop();
-        else if (b == &metronomeButton) state.metronomeEnabled.store (metronomeButton.getToggleState());
+        else if (b == &metronomeButton)
+        {
+            // Tap tempo: click the Click button in rhythm and the tempo
+            // follows. A lone click toggles the metronome as before.
+            const double now = juce::Time::getMillisecondCounter() / 1000.0;
+            if (lastTapTime > 0.0 && now - lastTapTime < 2.0)
+            {
+                tapTimes.push_back (now);
+                if (tapTimes.size() > 8) tapTimes.erase (tapTimes.begin());
+                if (tapTimes.size() >= 2)
+                {
+                    double sum = 0.0;
+                    for (size_t i = 1; i < tapTimes.size(); ++i) sum += tapTimes[i] - tapTimes[i - 1];
+                    const double avg = sum / (double) (tapTimes.size() - 1);
+                    if (avg > 0.0)
+                    {
+                        state.tempoBpm.store (juce::jlimit (20.0, 300.0, 60.0 / avg));
+                        state.metronomeEnabled.store (true);
+                        metronomeButton.setToggleState (true, juce::dontSendNotification);
+                    }
+                }
+                lastTapTime = now;
+            }
+            else
+            {
+                tapTimes.clear();
+                tapTimes.push_back (now);
+                lastTapTime = now;
+                state.metronomeEnabled.store (metronomeButton.getToggleState());
+            }
+        }
         else if (b == &browserButton && onBrowserToggle != nullptr) onBrowserToggle();
         else if (b == &mixerButton && onMixerToggle != nullptr) onMixerToggle();
     }
@@ -2302,17 +2695,7 @@ public:
         metronomeButton.setToggleState (state.metronomeEnabled.load(), juce::dontSendNotification);
         masterSlider.setValue (state.masterVolume.load() * 100.0, juce::dontSendNotification);
         playButton.setPlaying (player.isPlaying());
-        const double pos = player.getPositionSeconds();
-        const double bpm = state.tempoBpm.load();
-        const double beatSec = 60.0 / bpm;
-        const double barSec = beatSec * 4.0;
-        const int bar = (int) (pos / barSec) + 1;
-        const double inBar = pos - (bar - 1) * barSec;
-        const int beat = (int) (inBar / beatSec) + 1;
-        const double inBeat = inBar - (beat - 1) * beatSec;
-        const int ticks = (int) (inBeat / beatSec * 480.0);
-        timeDisplay.setText (juce::String (bar) + "." + juce::String (beat) + "."
-                             + juce::String (ticks).paddedLeft ('0', 3), juce::dontSendNotification);
+        tempoLabel.refreshText(); // tap tempo changes the tempo behind this label
     }
 
 private:
@@ -2339,7 +2722,8 @@ private:
     IconButton fastForwardButton { IconButton::Icon::FastForward };
     IconButton loopButton { IconButton::Icon::Loop };
     juce::TextButton metronomeButton, browserButton, mixerButton;
-    juce::Label timeDisplay;
+    double lastTapTime = -1.0;
+    std::vector<double> tapTimes;
     juce::Label tempoCaption, masterCaption;
     TempoLabel tempoLabel;
     juce::Slider masterSlider;
@@ -2537,7 +2921,7 @@ public:
         removeButton.setButtonText ("Remove");
         removeButton.addListener (this);
         addAndMakeVisible (removeButton);
-        hint.setText ("Folders scanned for VST3 plugins. The scanner comes later - these paths are saved now.", juce::dontSendNotification);
+        hint.setText ("Folders scanned for VST3 plugins. Close this window to scan new folders.", juce::dontSendNotification);
         hint.setColour (juce::Label::textColourId, juce::Colours::grey);
         addAndMakeVisible (hint);
     }
@@ -2643,9 +3027,15 @@ public:
         centreWithSize (520, 320);
         setVisible (true);
     }
-    void closeButtonPressed() override { setVisible (false); }
+    void setOnClose (std::function<void()> cb) { onClose = std::move (cb); }
+    void closeButtonPressed() override
+    {
+        setVisible (false);
+        if (onClose != nullptr) onClose();
+    }
 
 private:
+    std::function<void()> onClose;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (VstLocationsWindow)
 };
 
@@ -3054,7 +3444,10 @@ private:
 // Browser panel (right side): FX / piano / folder tabs. No Home tab.
 // FX = imported plugins later, piano = VST instruments later,
 // folder = drum kits and imported samples later. All pages blank for now.
-class BrowserComponent : public juce::Component, public juce::Button::Listener
+// Side browser panel: FX lists scanned VST3 effects, Piano lists scanned
+// VST3 instruments, Folder stays a placeholder for drum kits and samples.
+// Double-click an FX entry to add it to the selected track.
+class BrowserComponent : public juce::Component, public juce::Button::Listener, public juce::ListBoxModel
 {
 public:
     BrowserComponent()
@@ -3063,10 +3456,57 @@ public:
         addTab (pianoButton, "Piano");
         addTab (folderButton, "Folder");
         fxButton.setToggleState (true, juce::dontSendNotification);
-        pageLabel.setJustificationType (juce::Justification::centred);
-        pageLabel.setColour (juce::Label::textColourId, juce::Colours::grey);
-        addAndMakeVisible (pageLabel);
+        statusLabel.setJustificationType (juce::Justification::centredLeft);
+        statusLabel.setColour (juce::Label::textColourId, juce::Colours::grey);
+        addAndMakeVisible (statusLabel);
+        pluginList.setModel (this);
+        pluginList.setRowHeight (22);
+        addAndMakeVisible (pluginList);
         updatePage();
+    }
+    void setKnownList (juce::KnownPluginList* l) { knownList = l; refreshLists(); }
+    void setOnAddPlugin (std::function<void (const juce::PluginDescription&)> cb) { onAddPlugin = std::move (cb); }
+    void setScanState (bool scanning, const juce::String& status)
+    {
+        isScanning = scanning;
+        statusLabel.setText (status, juce::dontSendNotification);
+        if (! scanning) refreshLists();
+        else pluginList.updateContent();
+    }
+    void refreshLists()
+    {
+        if (isScanning) return;
+        shown.clear();
+        if (currentTab == 2)
+        {
+            statusLabel.setText ("Folder - drum kits and imported samples will appear here.", juce::dontSendNotification);
+        }
+        else if (knownList == nullptr)
+        {
+            statusLabel.setText ("No plugins scanned yet.", juce::dontSendNotification);
+        }
+        else
+        {
+            const bool wantInstruments = (currentTab == 1);
+            for (int i = 0; i < knownList->getNumTypes(); ++i)
+            {
+                auto* desc = knownList->getType (i);
+                if (desc == nullptr || desc->isInstrument != wantInstruments) continue;
+                shown.push_back (*desc);
+            }
+            if (shown.empty())
+            {
+                statusLabel.setText (wantInstruments
+                    ? "No instruments found - add a folder in Options > VST Locations."
+                    : "No effects found - add a folder in Options > VST Locations.", juce::dontSendNotification);
+            }
+            else
+            {
+                statusLabel.setText (juce::String ((int) shown.size()) + (wantInstruments ? " instruments" : " effects"), juce::dontSendNotification);
+            }
+        }
+        pluginList.updateContent();
+        pluginList.repaint();
     }
     void paint (juce::Graphics& g) override
     {
@@ -3082,7 +3522,8 @@ public:
         fxButton.setBounds (tabs.removeFromLeft (tw).reduced (2));
         pianoButton.setBounds (tabs.removeFromLeft (tw).reduced (2));
         folderButton.setBounds (tabs.reduced (2));
-        pageLabel.setBounds (area);
+        statusLabel.setBounds (area.removeFromTop (20).reduced (6, 0));
+        pluginList.setBounds (area);
     }
     void buttonClicked (juce::Button* b) override
     {
@@ -3094,6 +3535,26 @@ public:
         folderButton.setToggleState (currentTab == 2, juce::dontSendNotification);
         updatePage();
     }
+    int getNumRows() override { return (int) shown.size(); }
+    void paintListBoxItem (int row, juce::Graphics& g, int w, int h, bool selected) override
+    {
+        if (row < 0 || row >= (int) shown.size()) return;
+        if (selected) g.fillAll (juce::Colour (0xff2a5a8a));
+        g.setColour (juce::Colours::white);
+        g.setFont (13.0f);
+        g.drawText (shown[(size_t) row].name, 8, 0, w - 16, h, juce::Justification::centredLeft, true);
+    }
+    void listBoxItemDoubleClicked (int row, const juce::MouseEvent&) override
+    {
+        if (row < 0 || row >= (int) shown.size()) return;
+        if (currentTab == 1)
+        {
+            juce::AlertWindow::showMessageBoxAsync (juce::AlertWindow::InfoIcon, "Instruments",
+                "Instrument tracks arrive in a later version.");
+            return;
+        }
+        if (currentTab == 0 && onAddPlugin != nullptr) onAddPlugin (shown[(size_t) row]);
+    }
 private:
     void addTab (juce::TextButton& b, const juce::String& text)
     {
@@ -3102,18 +3563,15 @@ private:
         b.addListener (this);
         addAndMakeVisible (b);
     }
-    void updatePage()
-    {
-        static const char* pages[] = {
-            "FX - imported plugins will appear here.",
-            "Piano - VST instruments will appear here.",
-            "Folder - drum kits and imported samples will appear here."
-        };
-        pageLabel.setText (pages[currentTab], juce::dontSendNotification);
-    }
+    void updatePage() { refreshLists(); }
     int currentTab = 0;
     juce::TextButton fxButton, pianoButton, folderButton;
-    juce::Label pageLabel;
+    juce::Label statusLabel;
+    juce::ListBox pluginList;
+    juce::KnownPluginList* knownList = nullptr;
+    std::function<void (const juce::PluginDescription&)> onAddPlugin;
+    std::vector<juce::PluginDescription> shown;
+    bool isScanning = false;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (BrowserComponent)
 };
 
@@ -3129,6 +3587,8 @@ public:
     std::function<void()> onAddTrack;
     std::function<void (int)> onSelectTrack;
     std::function<void()> onTrackRenamed;
+    std::function<void (int, int)> onReorderTrack;
+    std::function<void (int, juce::Point<int>)> onTrackMenu;
 
     TracksAreaComponent (TimelineComponent& tl, std::vector<std::shared_ptr<Track>>& t)
         : timeline (tl), tracks (t)
@@ -3149,6 +3609,10 @@ public:
             auto strip = std::make_unique<TrackStripComponent> (tracks[(size_t) i]->state);
             strip->setNameText (tracks[(size_t) i]->name);
             strip->onSelect = [this, i] { if (onSelectTrack != nullptr) onSelectTrack (i); };
+            strip->trackIndex = i;
+            strip->onReorderTo = [this, i] (int to) { if (onReorderTrack != nullptr) onReorderTrack (i, to); };
+            strip->onTrackIndexAtY = [this] (int y) { return trackIndexAtY (y); };
+            strip->onTrackMenu = [this, i] (juce::Point<int> p) { if (onTrackMenu != nullptr) onTrackMenu (i, p); };
             strip->onRename = [this, i] (const juce::String& n)
             {
                 tracks[(size_t) i]->name = n;
@@ -3166,6 +3630,23 @@ public:
         for (int i = 0; i < (int) strips.size(); ++i)
             strips[(size_t) i]->setSelected (i == index);
     }
+    void renameTrack (int index)
+    {
+        if (index >= 0 && index < (int) strips.size()) strips[(size_t) index]->startRename();
+    }
+    int trackIndexAtY (int y) const
+    {
+        const int headerH = TimelineComponent::kLoopBarH + TimelineComponent::kRulerH;
+        if (y < headerH) return -1;
+        int yy = y - headerH;
+        for (int i = 0; i < (int) tracks.size(); ++i)
+        {
+            const int lh = timeline.laneHeight (i);
+            if (yy < lh) return i;
+            yy -= lh;
+        }
+        return (int) tracks.size() - 1;
+    }
 
     void scrollTimelineTo (int x)
     {
@@ -3180,7 +3661,7 @@ public:
     void resized() override
     {
         auto area = getLocalBounds();
-        auto left = area.removeFromLeft (190);
+        auto left = area.removeFromLeft (240);
         addButton.setBounds (left.removeFromTop (TimelineComponent::kLoopBarH + TimelineComponent::kRulerH).reduced (2));
         for (int i = 0; i < (int) strips.size(); ++i)
             strips[(size_t) i]->setBounds (left.removeFromTop (timeline.laneHeight (i)));
@@ -3237,6 +3718,45 @@ class MainComponent : public juce::Component,
                       public juce::Timer
 {
 public:
+    // Thin drag bar: horizontal (drag up/down to resize the mixer) or
+    // vertical (drag left/right to resize the browser panel).
+    struct DragResizeBar : public juce::Component
+    {
+        bool vertical = false; // false = horizontal bar, resizes height
+        std::function<void()> onDragStart;
+        std::function<void (int)> onDragDelta; // pixels dragged since mouseDown
+        std::function<void()> onDragEnd;
+        void paint (juce::Graphics& g) override
+        {
+            g.fillAll (juce::Colour (0xff2e3238));
+            g.setColour (juce::Colour (0xff454a51));
+            if (vertical) g.fillRect (2, 0, 2, getHeight());
+            else g.fillRect (0, 2, getWidth(), 2);
+        }
+        void mouseEnter (const juce::MouseEvent&) override
+        {
+            setMouseCursor (vertical ? juce::MouseCursor::LeftRightResizeCursor
+                                     : juce::MouseCursor::UpDownResizeCursor);
+        }
+        void mouseDown (const juce::MouseEvent& e) override
+        {
+            dragStartX = e.getScreenX();
+            dragStartY = e.getScreenY();
+            if (onDragStart != nullptr) onDragStart();
+        }
+        void mouseDrag (const juce::MouseEvent& e) override
+        {
+            if (onDragDelta != nullptr)
+                onDragDelta (vertical ? (e.getScreenX() - dragStartX) : (e.getScreenY() - dragStartY));
+        }
+        void mouseUp (const juce::MouseEvent&) override
+        {
+            if (onDragEnd != nullptr) onDragEnd();
+        }
+    private:
+        int dragStartX = 0, dragStartY = 0;
+    };
+
     MainComponent (juce::AudioDeviceManager& dm) : deviceManager (dm), timeline (clipPlayer, tracks, globalState),
                       tracksArea (timeline, tracks),
                       transport (clipPlayer, globalState, [this] { toggleBrowser(); }, [this] { toggleMixer(); }),
@@ -3265,8 +3785,18 @@ public:
         zoomSlider.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
         zoomSlider.addListener (this);
         addAndMakeVisible (zoomSlider);
-        snapLabel.setText ("Snap", juce::dontSendNotification);
-        addAndMakeVisible (snapLabel);
+        snapToggle.setButtonText ("Snap");
+        snapToggle.setClickingTogglesState (true);
+        snapToggle.setToggleState (true, juce::dontSendNotification);
+        snapToggle.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xff4a90d9));
+        snapToggle.addListener (this);
+        addAndMakeVisible (snapToggle);
+        followButton.setButtonText ("Follow");
+        followButton.setClickingTogglesState (true);
+        followButton.setToggleState (true, juce::dontSendNotification);
+        followButton.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xff4a90d9));
+        followButton.addListener (this);
+        addAndMakeVisible (followButton);
         snapBox.addItem ("1/4", 1);
         snapBox.addItem ("1/8", 2);
         snapBox.addItem ("1/16", 3);
@@ -3285,6 +3815,10 @@ public:
         tracksArea.onAddTrack = [this] { addTrack(); };
         tracksArea.onSelectTrack = [this] (int i) { selectTrack (i); };
         tracksArea.onTrackRenamed = [this] { mixer.rebuild(); };
+        tracksArea.onReorderTrack = [this] (int from, int to) { moveTrack (from, to); };
+        tracksArea.onTrackMenu = [this] (int i, juce::Point<int> p) { showTrackMenu (i, p); };
+        timeline.setOnTrackMenu ([this] (int i, juce::Point<int> p) { showTrackMenu (i, p); });
+        timeline.setOnZoomChanged ([this] (double v) { zoomSlider.setValue (v, juce::dontSendNotification); });
         tracksViewport.setViewedComponent (&tracksArea, false);
         tracksViewport.setScrollBarsShown (true, false); // vertical scrolling
         addAndMakeVisible (tracksViewport);
@@ -3292,6 +3826,18 @@ public:
         addAndMakeVisible (transport);
         addAndMakeVisible (browser);
         browser.setVisible (false);
+        mixerHeight = juce::jlimit (120, 420, getSimpleDAWSettings().getIntValue ("mixerHeight", 210));
+        browserWidth = juce::jlimit (160, 420, getSimpleDAWSettings().getIntValue ("browserWidth", 220));
+        mixerResizeBar.vertical = false;
+        mixerResizeBar.onDragStart = [this] { dragStartSize = mixerHeight; };
+        mixerResizeBar.onDragDelta = [this] (int d) { mixerHeight = juce::jlimit (120, 420, dragStartSize - d); resized(); };
+        mixerResizeBar.onDragEnd = [this] { getSimpleDAWSettings().setValue ("mixerHeight", mixerHeight); getSimpleDAWSettings().saveIfNeeded(); };
+        addAndMakeVisible (mixerResizeBar);
+        browserResizeBar.vertical = true;
+        browserResizeBar.onDragStart = [this] { dragStartSize = browserWidth; };
+        browserResizeBar.onDragDelta = [this] (int d) { browserWidth = juce::jlimit (160, 420, dragStartSize - d); resized(); };
+        browserResizeBar.onDragEnd = [this] { getSimpleDAWSettings().setValue ("browserWidth", browserWidth); getSimpleDAWSettings().saveIfNeeded(); };
+        addAndMakeVisible (browserResizeBar);
         addTrack(); // Track 1
         setWantsKeyboardFocus (true);
         sourcePlayer.setSource (&clipPlayer);
@@ -3308,6 +3854,9 @@ public:
         mixer.onTogglePluginBypass = [this] (int ti, int slot) { togglePluginBypass (ti, slot); };
         mixer.onRequestPluginScan = [this] { startPluginScan(); };
         mixer.knownList = &knownPlugins;
+        browser.setKnownList (&knownPlugins);
+        browser.setOnAddPlugin ([this] (const juce::PluginDescription& d) { addPluginToTrack (selectedTrack, d); });
+        startPluginScan(); // scan the VST locations at startup, in the background
         lastSavedFingerprint = buildProjectFingerprint();
         startTimerHz (30);
         setSize (1200, 780); // LAST: setContentOwned resizes the window to fit this component
@@ -3378,6 +3927,107 @@ public:
         resized();
     }
 
+    void duplicateSelectedTrack()
+    {
+        if (selectedTrack < 0 || selectedTrack >= (int) tracks.size()) return;
+        auto& src = *tracks[(size_t) selectedTrack];
+        auto track = std::make_shared<Track>();
+        juce::String base = src.name + " copy";
+        juce::String name = base;
+        for (int n = 2; ; ++n)
+        {
+            bool taken = false;
+            for (auto& t : tracks) if (t->name == name) { taken = true; break; }
+            if (! taken) break;
+            name = base + " " + juce::String (n);
+        }
+        track->name = name;
+        track->state.volume.store (src.state.volume.load());
+        track->state.pan.store (src.state.pan.load());
+        track->state.muted.store (src.state.muted.load());
+        track->state.solo.store (src.state.solo.load());
+        track->state.eqLowDb.store (src.state.eqLowDb.load());
+        track->state.eqMidDb.store (src.state.eqMidDb.load());
+        track->state.eqHighDb.store (src.state.eqHighDb.load());
+        track->state.compGainDb.store (src.state.compGainDb.load());
+        track->state.compReduction.store (src.state.compReduction.load());
+        timeline.beginEdit();
+        for (auto& c : *src.loadClips())
+        {
+            auto nc = std::make_shared<Clip>();
+            nc->id = timeline.allocateClipId();
+            nc->name = c->name;
+            nc->colour = c->colour;
+            nc->sampleRate = c->sampleRate;
+            nc->buffer.makeCopyOf (c->buffer);
+            nc->startSample.store (c->startSample.load());
+            nc->fadeInSec.store (c->fadeInSec.load());
+            nc->fadeOutSec.store (c->fadeOutSec.load());
+            nc->buildPeaks();
+            track->modifyClips ([&] (auto& list) { list.push_back (nc); });
+        }
+        if (auto ins = src.loadInserts())
+        {
+            for (auto& slot : *ins)
+            {
+                juce::String stateBase64;
+                if (slot.instance != nullptr)
+                {
+                    juce::MemoryBlock state;
+                    slot.instance->getStateInformation (state);
+                    if (state.getSize() > 0)
+                        stateBase64 = juce::Base64::toBase64 (state.getData(), (int) state.getSize());
+                }
+                auto instance = createPluginInstance (slot.desc, stateBase64);
+                if (instance == nullptr) continue;
+                InsertSlot ns;
+                ns.instance = instance;
+                ns.desc = slot.desc;
+                ns.bypassed = slot.bypassed;
+                track->modifyInserts ([&] (auto& list) { list.push_back (std::move (ns)); });
+            }
+        }
+        tracks.push_back (track);
+        timeline.commitEdit();
+        clipPlayer.publishTracks (tracks);
+        tracksArea.rebuildStrips();
+        mixer.rebuild();
+        selectTrack ((int) tracks.size() - 1);
+        resized();
+    }
+
+    void moveTrack (int from, int to)
+    {
+        if (from == to || from < 0 || to < 0 || from >= (int) tracks.size() || to >= (int) tracks.size()) return;
+        timeline.beginEdit();
+        auto t = tracks[(size_t) from];
+        tracks.erase (tracks.begin() + from);
+        tracks.insert (tracks.begin() + to, std::move (t));
+        timeline.commitEdit();
+        clipPlayer.publishTracks (tracks);
+        tracksArea.rebuildStrips();
+        mixer.rebuild();
+        selectTrack (to);
+        resized();
+    }
+
+    void showTrackMenu (int trackIndex, juce::Point<int> screenPos)
+    {
+        if (trackIndex < 0 || trackIndex >= (int) tracks.size()) return;
+        selectTrack (trackIndex);
+        juce::PopupMenu menu;
+        menu.addItem (1, "Duplicate track");
+        menu.addItem (2, "Rename track");
+        menu.addItem (3, "Delete track");
+        menu.showMenuAsync (juce::PopupMenu::Options().withTargetScreenArea (juce::Rectangle<int> (screenPos.x, screenPos.y, 1, 1)),
+            [this, trackIndex] (int result)
+            {
+                if (result == 1) duplicateSelectedTrack();
+                else if (result == 2) tracksArea.renameTrack (trackIndex);
+                else if (result == 3) deleteSelectedTrack();
+            });
+    }
+
     void deleteSelectedTrack()
     {
         if (selectedTrack < 0 || selectedTrack >= (int) tracks.size()) return;
@@ -3408,7 +4058,15 @@ public:
     void openVstLocations()
     {
         if (vstLocationsWindow == nullptr)
+        {
             vstLocationsWindow = std::make_unique<VstLocationsWindow>();
+            vstLocationsWindow->setOnClose ([this]
+            {
+                if (VstLocationsComponent::loadPaths().joinIntoString (";") != vstPathsBeforeOpen.joinIntoString (";"))
+                    startPluginScan();
+            });
+        }
+        vstPathsBeforeOpen = VstLocationsComponent::loadPaths();
         vstLocationsWindow->setVisible (true);
         vstLocationsWindow->toFront (true);
     }
@@ -3427,8 +4085,10 @@ public:
     }
     void saveKnownPlugins()
     {
+        auto f = getKnownPluginsFile();
+        f.getParentDirectory().createDirectory(); // XmlElement::writeTo does not create it
         if (auto xml = knownPlugins.createXml())
-            xml->writeTo (getKnownPluginsFile());
+            xml->writeTo (f);
     }
 
     std::shared_ptr<juce::AudioPluginInstance> createPluginInstance (const juce::PluginDescription& desc, const juce::String& stateBase64)
@@ -3472,7 +4132,7 @@ public:
         if (desc.isInstrument)
         {
             juce::AlertWindow::showMessageBoxAsync (juce::AlertWindow::InfoIcon, "Instruments",
-                "Instrument plugins are not in v1 - inserts are effects only.");
+                "Instrument plugins need instrument tracks, which arrive in a later version.");
             return;
         }
         auto& track = *tracks[(size_t) trackIndex];
@@ -3568,6 +4228,7 @@ public:
             if (formatManager.getFormat (i)->getName() == "VST3") vst3 = formatManager.getFormat (i);
         if (vst3 == nullptr) return;
         mixer.setPluginScanStatus (true, "Scanning VST folders...");
+        browser.setScanState (true, "Scanning VST folders...");
         pluginScanCancel.store (false);
         juce::FileSearchPath searchPaths (VstLocationsComponent::loadPaths().joinIntoString (";"));
         juce::File deadMansPedal = getSimpleDAWSettings().getFile().getSiblingFile ("VstScanCrash.txt");
@@ -3578,8 +4239,15 @@ public:
             while (! pluginScanCancel.load() && scanner.scanNextFile (true, name)) {}
             juce::MessageManager::callAsync ([this]
             {
+                // The finished thread stays joinable until joined: join and
+                // drop it here, or no later scan (button or locations change)
+                // would ever start again.
+                if (pluginScanThread != nullptr && pluginScanThread->joinable())
+                    pluginScanThread->join();
+                pluginScanThread.reset();
                 saveKnownPlugins();
                 mixer.setPluginScanStatus (false, "Scan finished.");
+                browser.setScanState (false, "Scan finished.");
                 mixer.refreshPluginSearch();
             });
         });
@@ -3606,7 +4274,7 @@ public:
                << "," << juce::String (t->state.compReduction.load()) << "]";
             if (auto clips = t->loadClips())
                 for (auto& c : *clips)
-                    fp << "C[" << c->id << "," << c->name << "," << c->startSample.load() << "," << c->buffer.getNumSamples() << "," << c->sampleRate << "]";
+                    fp << "C[" << c->id << "," << c->name << "," << c->startSample.load() << "," << c->buffer.getNumSamples() << "," << c->sampleRate << "," << c->fadeInSec.load() << "," << c->fadeOutSec.load() << "]";
             if (auto ins = t->loadInserts())
                 for (auto& slot : *ins)
                     fp << "P[" << slot.desc.fileOrIdentifier << "," << slot.desc.uniqueId << "," << (slot.bypassed ? "1" : "0") << "]";
@@ -3651,6 +4319,8 @@ public:
                 cobj->setProperty ("name", cs.name);
                 cobj->setProperty ("startSample", (juce::int64) cs.startSample);
                 cobj->setProperty ("sampleRate", cs.sampleRate);
+                cobj->setProperty ("fadeInSec", cs.fadeInSec);
+                cobj->setProperty ("fadeOutSec", cs.fadeOutSec);
                 cobj->setProperty ("audio", "audio/" + juce::String (audioIdx++) + ".wav");
                 clipArr.add (juce::var (cobj));
             }
@@ -3781,6 +4451,8 @@ public:
                         cs.colour = kPalette[(size_t) (cs.id % 8)];
                         cs.sampleRate = (double) cobj->getProperty ("sampleRate");
                         cs.startSample = (juce::int64) cobj->getProperty ("startSample");
+                        cs.fadeInSec = (float) (double) cobj->getProperty ("fadeInSec");
+                        cs.fadeOutSec = (float) (double) cobj->getProperty ("fadeOutSec");
                         auto* entry = findZipEntry (zip, cobj->getProperty ("audio").toString());
                         if (entry == nullptr) continue;
                         std::unique_ptr<juce::InputStream> audioStream (zip.createStreamForEntry (*entry));
@@ -4096,11 +4768,12 @@ public:
                             if (i0 < 0 || i0 >= total) continue;
                             const double frac = srcPos - i0;
                             const int i1 = juce::jmin (i0 + 1, total - 1);
+                            const float fg = clipFadeGain (*c, srcPos);
                             for (int ch = 0; ch < 2; ++ch)
                             {
                                 const int srcCh = juce::jmin (ch, c->buffer.getNumChannels() - 1);
                                 const float* d = c->buffer.getReadPointer (srcCh);
-                                temp.addSample (ch, n, d[i0] + (float) (frac * (d[i1] - d[i0])));
+                                temp.addSample (ch, n, (d[i0] + (float) (frac * (d[i1] - d[i0]))) * fg);
                             }
                         }
                     }
@@ -4218,17 +4891,36 @@ public:
         deleteButton.setBounds (top.removeFromLeft (80).reduced (4));
         zoomLabel.setBounds (top.removeFromLeft (45).reduced (4));
         zoomSlider.setBounds (top.removeFromLeft (160).reduced (4));
-        snapLabel.setBounds (top.removeFromLeft (44).reduced (4));
+        snapToggle.setBounds (top.removeFromLeft (56).reduced (4));
         snapBox.setBounds (top.removeFromLeft (72).reduced (4));
         audioButton.setBounds (top.removeFromLeft (64).reduced (4));
         addTrackButton.setBounds (top.removeFromLeft (44).reduced (4));
+        followButton.setBounds (top.removeFromLeft (64).reduced (4));
         transport.setBounds (area.removeFromBottom (64));
         if (mixerOpen)
-            mixer.setBounds (area.removeFromBottom (210));
+        {
+            auto mixerArea = area.removeFromBottom (mixerHeight);
+            mixer.setBounds (mixerArea);
+            mixerResizeBar.setBounds (mixerArea.getX(), mixerArea.getY() - 3, mixerArea.getWidth(), 6);
+            mixerResizeBar.setVisible (true);
+        }
         else
+        {
             mixer.setVisible (false);
+            mixerResizeBar.setVisible (false);
+        }
         if (browserOpen)
-            browser.setBounds (area.removeFromRight (220));
+        {
+            auto browserArea = area.removeFromRight (browserWidth);
+            browser.setBounds (browserArea);
+            browserResizeBar.setBounds (browserArea.getX() - 3, browserArea.getY(), 6, browserArea.getHeight());
+            browserResizeBar.setVisible (true);
+        }
+        else
+        {
+            browser.setVisible (false);
+            browserResizeBar.setVisible (false);
+        }
         tracksViewport.setBounds (area);
         // Fill the viewport height: no empty light area below the lanes.
         // NOTE: size from the viewport's own bounds, never getViewWidth() /
@@ -4244,6 +4936,8 @@ public:
         if (b == &selectButton) setTool (TimelineComponent::Tool::Select);
         else if (b == &razorButton) setTool (TimelineComponent::Tool::Razor);
         else if (b == &addTrackButton) addTrack();
+        else if (b == &snapToggle) timeline.setSnapEnabled (snapToggle.getToggleState());
+        else if (b == &followButton) followPlayhead = followButton.getToggleState();
         else if (b == &deleteButton) timeline.deleteSelected();
         else if (b == &audioButton) openAudioSettings();
     }
@@ -4323,6 +5017,8 @@ public:
             openChannelEditor();
             return true;
         }
+        if (kc == 'e' || kc == 'E') { timeline.setPixelsPerSecond (timeline.getPixelsPerSecond() * 1.15); return true; }
+        if (kc == 'w' || kc == 'W') { timeline.setPixelsPerSecond (timeline.getPixelsPerSecond() / 1.15); return true; }
         if (key.isKeyCode (juce::KeyPress::F5Key))
         {
             toggleBrowser();
@@ -4340,7 +5036,7 @@ public:
     {
         timeline.repaint();
         // Auto-scroll: keep the playhead visible while playing.
-        if (clipPlayer.isPlaying())
+        if (followPlayhead && clipPlayer.isPlaying())
             tracksArea.scrollTimelineTo (timeline.secondsToX (clipPlayer.getPositionSeconds()));
         flushRetiredPlugins();
         // Dirty star in the title, refreshed only when the state changes.
@@ -4376,12 +5072,18 @@ private:
     TransportBarComponent transport;
     MixerComponent mixer;
     BrowserComponent browser;
+    DragResizeBar mixerResizeBar, browserResizeBar;
+    int mixerHeight = 210;
+    int browserWidth = 220;
+    int dragStartSize = 0;
     juce::Viewport tracksViewport;
     juce::MenuBarComponent menuBar;
     IconButton selectButton { IconButton::Icon::Pointer };
     IconButton razorButton { IconButton::Icon::Razor };
     juce::TextButton deleteButton, addTrackButton, audioButton;
-    juce::Label zoomLabel, snapLabel;
+    juce::Label zoomLabel;
+    juce::TextButton snapToggle, followButton;
+    bool followPlayhead = true;
     juce::Slider zoomSlider;
     juce::ComboBox snapBox;
     int selectedTrack = 0;
@@ -4390,6 +5092,7 @@ private:
     std::unique_ptr<ChannelEditorWindow> channelEditor;
     std::unique_ptr<AudioSettingsWindow> audioWindow;
     std::unique_ptr<VstLocationsWindow> vstLocationsWindow;
+    juce::StringArray vstPathsBeforeOpen;
     // Project file (empty = never saved) + fingerprint at last save/load.
     juce::File projectFile;
     juce::String lastSavedFingerprint;
@@ -4754,7 +5457,7 @@ class SimpleDAWApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "SimpleDAW"; }
-    const juce::String getApplicationVersion() override { return "2.4.0"; }
+    const juce::String getApplicationVersion() override { return "3.0.0"; }
     bool moreThanOneInstanceAllowed() override { return true; }
 
     void initialise (const juce::String&) override

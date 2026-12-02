@@ -1,4 +1,4 @@
-// SimpleDAW v3.0.1 - multi-track audio editor.
+// SimpleDAW v3.0.2 - multi-track audio editor.
 // Drag audio files from Explorer onto any track lane or track header.
 // Tools (top bar, Studio One style): Select (pointer), Razor (splits a clip
 // where you click), Delete. '+' adds a track at once, no dialog.
@@ -3469,9 +3469,12 @@ public:
     void setScanState (bool scanning, const juce::String& status)
     {
         isScanning = scanning;
-        statusLabel.setText (status, juce::dontSendNotification);
         if (! scanning) refreshLists();
         else pluginList.updateContent();
+        // Set the status AFTER the refresh: refreshLists writes its own
+        // status text ("No effects found", "3 effects"), which used to
+        // erase the crash message before Bryce ever saw it (v3.0.1 bug).
+        statusLabel.setText (status, juce::dontSendNotification);
     }
     void refreshLists()
     {
@@ -3865,7 +3868,18 @@ public:
         juce::File pedalAtStartup = getSimpleDAWSettings().getFile().getSiblingFile ("VstScanCrash.txt");
         if (pedalAtStartup.existsAsFile() && pedalAtStartup.getSize() > 0)
         {
-            browser.setScanState (false, "Last VST scan crashed - auto-scan off. Press Scan VSTs to retry.");
+            // Last line of the pedal file = the plugin being scanned when
+            // the app died. Name it, so the bad plugin is visible in the
+            // browser instead of hidden in AppData.
+            juce::StringArray pedalLines;
+            pedalAtStartup.readLines (pedalLines);
+            pedalLines.removeEmptyStrings();
+            juce::String culprit = pedalLines.isEmpty() ? juce::String()
+                : juce::File (pedalLines[pedalLines.size() - 1]).getFileName();
+            juce::String crashMsg = culprit.isNotEmpty()
+                ? "Last VST scan crashed on " + culprit + " - skipped. Press Scan VSTs to retry."
+                : "Last VST scan crashed - auto-scan off. Press Scan VSTs to retry.";
+            browser.setScanState (false, crashMsg);
             mixer.setPluginScanStatus (false, "Last VST scan crashed - auto-scan off.");
         }
         else
@@ -5472,7 +5486,7 @@ class SimpleDAWApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "SimpleDAW"; }
-    const juce::String getApplicationVersion() override { return "3.0.1"; }
+    const juce::String getApplicationVersion() override { return "3.0.2"; }
     bool moreThanOneInstanceAllowed() override { return true; }
 
     void initialise (const juce::String&) override

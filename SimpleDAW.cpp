@@ -1,4 +1,4 @@
-// SimpleDAW v3.2.0 - multi-track audio editor.
+// SimpleDAW v3.2.1 - multi-track audio editor.
 // Drag audio files from Explorer onto any track lane or track header.
 // Tools (top bar, Studio One style): Select (pointer), Razor (splits a clip
 // where you click), Pencil (draws MIDI regions — regions come later, the tool
@@ -779,6 +779,7 @@ public:
         if (reorderDragging && onReorderTo != nullptr && dragTarget >= 0)
             onReorderTo (dragTarget);
         reorderDragging = false;
+        reorderArmed = false; // v3.2.1 cleanup: never arm a later drag
     }
 
     void timerCallback() override
@@ -1425,6 +1426,9 @@ public:
     }
     double getPixelsPerSecond() const { return pxPerSec; }
     void setOnZoomChanged (std::function<void (double)> cb) { onZoomChanged = std::move (cb); }
+    // v3.2.1 fix 1: MainComponent::selectTrack must sync this — the timeline
+    // keeps its own selectedTrack, and pasteAtPlayhead reads it.
+    void setSelectedTrack (int index) { selectedTrack = index; }
     double xToSeconds (int x) const { return x / pxPerSec; }
     int secondsToX (double s) const { return (int) std::llround (s * pxPerSec); }
     double totalSeconds() const { return player.totalEnd.load() / player.getRate(); }
@@ -3832,11 +3836,14 @@ public:
         else
         {
             const bool wantInstruments = (currentTab == 1);
-            for (int i = 0; i < knownList->getNumTypes(); ++i)
+            // v3.2.1 fix 3: locked copy — the scan thread reallocates the
+            // live list, so never read it through the deprecated unlocked
+            // getType(), same as PluginSearchComponent::refreshList.
+            const auto types = knownList->getTypes();
+            for (auto& desc : types)
             {
-                auto* desc = knownList->getType (i);
-                if (desc == nullptr || desc->isInstrument != wantInstruments) continue;
-                shown.push_back (*desc);
+                if (desc.isInstrument != wantInstruments) continue;
+                shown.push_back (desc);
             }
             if (shown.empty())
             {
@@ -4326,6 +4333,7 @@ public:
         if (index < 0 || index >= (int) tracks.size()) return;
         selectedTrack = index;
         tracksArea.setSelectedTrack (index);
+        timeline.setSelectedTrack (index);
         if (channelEditor != nullptr)
             channelEditor->setTrack (tracks[(size_t) index]->state, tracks[(size_t) index]->name);
     }
@@ -5076,8 +5084,17 @@ public:
     {
         withSavedCheck ([this]
         {
-            if (! isDirty())
-                getAutosaveFileFor (projectFile).deleteFile();
+            // v3.2.1 fix 4: onProceed runs after Save (now clean), when
+            // clean already, or after "Don't save" (still dirty). Only the
+            // last case used to keep the autosave, so a discarded recovery
+            // offered itself again on the start page. Delete it in every
+            // case: the autosave is spent once the song is closed.
+            getAutosaveFileFor (projectFile).deleteFile();
+            // Untitled recovery: the autosave IS the project file (there is
+            // no separate song file), so delete that too — but only on
+            // "Don't save" (still dirty), never after a save.
+            if (isDirty() && projectFile == getUntitledAutosaveFile())
+                projectFile.deleteFile();
             if (onRequestCloseSong != nullptr) onRequestCloseSong();
         });
     }
@@ -5469,6 +5486,13 @@ public:
         if (key.getKeyCode() == 's' || key.getKeyCode() == 'S')
         {
             timeline.splitSelectedAtPlayhead();
+            return true;
+        }
+        // v3.2.1 fix 2: 'g' was missing here, so grouping failed whenever
+        // MainComponent (not the timeline) held keyboard focus.
+        if (kc == 'g' || kc == 'G')
+        {
+            timeline.groupSelectedClips();
             return true;
         }
         if (kc == 'c' || kc == 'C')
@@ -6287,10 +6311,14 @@ public:
     }
     void openSongFile (const juce::File& file, const juce::File& useAsProjectFile = juce::File())
     {
+        // Copy first: setContentOwned below deletes the start page, which owns
+        // the recovery row these references point into (Recover crash fix).
+        juce::File fileToOpen = file;
+        juce::File projectToUse = useAsProjectFile;
         auto* song = new MainComponent (deviceManager);
         song->setOnRequestCloseSong ([this] { showStartPage(); });
         setContentOwned (song, true);
-        if (! song->loadProjectFromFile (file, useAsProjectFile))
+        if (! song->loadProjectFromFile (fileToOpen, projectToUse))
         {
             juce::AlertWindow::showMessageBoxAsync (juce::AlertWindow::WarningIcon, "Open failed",
                 "That file could not be opened as a SimpleDAW song.");
@@ -6319,7 +6347,7 @@ class SimpleDAWApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "SimpleDAW"; }
-    const juce::String getApplicationVersion() override { return "3.2.0"; }
+    const juce::String getApplicationVersion() override { return "3.2.1"; }
     bool moreThanOneInstanceAllowed() override { return true; }
 
     void initialise (const juce::String&) override

@@ -1,4 +1,4 @@
-// SimpleDAW v3.0.0 - multi-track audio editor.
+// SimpleDAW v3.0.1 - multi-track audio editor.
 // Drag audio files from Explorer onto any track lane or track header.
 // Tools (top bar, Studio One style): Select (pointer), Razor (splits a clip
 // where you click), Delete. '+' adds a track at once, no dialog.
@@ -3856,7 +3856,22 @@ public:
         mixer.knownList = &knownPlugins;
         browser.setKnownList (&knownPlugins);
         browser.setOnAddPlugin ([this] (const juce::PluginDescription& d) { addPluginToTrack (selectedTrack, d); });
-        startPluginScan(); // scan the VST locations at startup, in the background
+        // If the last scan crashed mid-flight, the dead-man's-pedal file
+        // still names the culprit (non-empty): skip the automatic scan this
+        // launch so the app opens clean. The Scan VSTs button still works,
+        // and the scanner blacklists the crashed plugin from the pedal file.
+        // A clean scan leaves the pedal file empty (0 bytes), so size > 0 is
+        // the crash signal, not mere existence.
+        juce::File pedalAtStartup = getSimpleDAWSettings().getFile().getSiblingFile ("VstScanCrash.txt");
+        if (pedalAtStartup.existsAsFile() && pedalAtStartup.getSize() > 0)
+        {
+            browser.setScanState (false, "Last VST scan crashed - auto-scan off. Press Scan VSTs to retry.");
+            mixer.setPluginScanStatus (false, "Last VST scan crashed - auto-scan off.");
+        }
+        else
+        {
+            startPluginScan(); // scan the VST locations at startup, in the background
+        }
         lastSavedFingerprint = buildProjectFingerprint();
         startTimerHz (30);
         setSize (1200, 780); // LAST: setContentOwned resizes the window to fit this component
@@ -5457,7 +5472,7 @@ class SimpleDAWApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "SimpleDAW"; }
-    const juce::String getApplicationVersion() override { return "3.0.0"; }
+    const juce::String getApplicationVersion() override { return "3.0.1"; }
     bool moreThanOneInstanceAllowed() override { return true; }
 
     void initialise (const juce::String&) override

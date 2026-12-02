@@ -1,11 +1,13 @@
-// SimpleDAW v3.1.0 - multi-track audio editor.
+// SimpleDAW v3.2.0 - multi-track audio editor.
 // Drag audio files from Explorer onto any track lane or track header.
 // Tools (top bar, Studio One style): Select (pointer), Razor (splits a clip
-// where you click), Delete. '+' adds a track at once, no dialog.
+// where you click), Pencil (draws MIDI regions — regions come later, the tool
+// is here now), Delete. '+' adds a track at once, no dialog. Right-click an
+// empty lane to add a track. Drag a clip onto another lane to move it there.
 // Menu bar (top): File > New / Open / Save / Save As / Close Song /
 // Export Mixdown (WAV, name + folder dialog). Songs save as .sdaw files:
 // a zip with project.json + one 32-bit float WAV per clip. The start page
-// (Studio One style) lists recent songs, opens one on a click, and offers
+// lists recent songs, opens one on a click, and offers
 // to recover autosaves left by a crash. Autosave runs every 30 seconds.
 // Options > Audio Device (device, rate, buffer) + VST Locations (VST3
 // search paths, saved in the app settings, scanned for plugins).
@@ -13,15 +15,18 @@
 // Grid snap: cursor, razor and clip moves snap to the grid; the Snap box
 // sets the steps (1/4, 1/8, 1/16, 1/32); hold Shift while moving to turn
 // snap off. Ruler click moves the playhead; lane clicks never move it.
-// Track control strips (Studio One style): volume fader with the 3-band EQ
-// (100 Hz / 700 Hz / 10 kHz shelf) right next to it (always visible), pan,
-// mute, solo, level meter. Click a strip to select the track; double-click
-// the name to rename it. New tracks auto-name Track 1, Track 2, ...
+// Track headers, Studio One style, adaptive (Tesler's Law: the complexity
+// exists, the user reveals it by widening). Drag the header's right edge to
+// resize: standard width shows name + volume + pan knob; wider reveals the
+// 3-band EQ (100 Hz / 700 Hz / 10 kHz shelf); max width adds the compressor
+// (Gain + Reduction). Pan is a knob, volume a fader — different controls look
+// different. Mute, solo, level meter. Click a header to select the track;
+// double-click the name to rename it. New tracks auto-name Track 1, Track 2, ...
 // X opens the channel editor (free-floating window): 3-band EQ + CLA-2A
 // style compressor (Gain + Reduction), plus a blank plugin drop area.
 // Bottom transport bar (centred): return to zero, rewind, stop, play,
-// fast forward, loop, time display (bars.beats only), tempo, metronome,
-// master fader. Browser and Mixer buttons stay at the right.
+// fast forward, loop, tempo, metronome, master fader, zoom. Browser and
+// Mixer buttons stay at the right.
 // Mixer below the tracks: one channel per track (1:1), Inserts + opens a
 // searchable plugin window, Mute/Solo, fader, meter; Main master channel
 // at the right, separated by a gap; all channels route into Main.
@@ -705,9 +710,6 @@ public:
         soloButton.addListener (this);
         addAndMakeVisible (soloButton);
 
-        volLabel.setText ("Volume", juce::dontSendNotification);
-        volLabel.setFont (11.0f);
-        addAndMakeVisible (volLabel);
         volumeSlider.setSliderStyle (juce::Slider::LinearHorizontal);
         volumeSlider.setRange (0.0, 100.0, 1.0);
         volumeSlider.setValue (100.0, juce::dontSendNotification);
@@ -716,28 +718,23 @@ public:
         volumeSlider.addListener (this);
         addAndMakeVisible (volumeSlider);
 
-        panLabel.setText ("Pan", juce::dontSendNotification);
-        panLabel.setFont (11.0f);
-        addAndMakeVisible (panLabel);
-        panSlider.setSliderStyle (juce::Slider::LinearHorizontal);
-        panSlider.setRange (-100.0, 100.0, 1.0);
-        panSlider.setValue (0.0, juce::dontSendNotification);
-        panSlider.setTextBoxStyle (juce::Slider::TextBoxRight, false, 48, 18);
-        panSlider.addListener (this);
-        addAndMakeVisible (panSlider);
+        // Pan is a knob, not a slider: different controls look different.
+        setupKnob (panKnob, panKnobLabel, "Pan");
+        panKnob.setRange (-100.0, 100.0, 1.0);
+        panKnob.setTextValueSuffix ("");
 
-        meterLabel.setText ("Level", juce::dontSendNotification);
-        meterLabel.setFont (11.0f);
-        addAndMakeVisible (meterLabel);
         addAndMakeVisible (meter);
-
-        eqLabel.setText ("EQ", juce::dontSendNotification);
-        eqLabel.setFont (juce::Font (12.0f, juce::Font::bold));
-        addAndMakeVisible (eqLabel);
 
         setupKnob (lowKnob, lowLabel, "100 Hz");
         setupKnob (midKnob, midLabel, "700 Hz");
         setupKnob (highKnob, highLabel, "10 kHz");
+
+        // Compressor (max width only): Gain + Reduction, the same knobs as
+        // the channel editor.
+        setupKnob (gainKnob, gainLabel, "Gain");
+        setupKnob (reductionKnob, reductionLabel, "Reduction");
+        reductionKnob.setRange (0.0, 100.0, 1.0);
+        reductionKnob.setTextValueSuffix ("");
 
         startTimerHz (10); // keep controls in sync with state changed elsewhere
     }
@@ -787,10 +784,12 @@ public:
     void timerCallback() override
     {
         volumeSlider.setValue (state.volume.load() * 100.0, juce::dontSendNotification);
-        panSlider.setValue (state.pan.load() * 100.0, juce::dontSendNotification);
+        panKnob.setValue (state.pan.load() * 100.0, juce::dontSendNotification);
         lowKnob.setValue (state.eqLowDb.load(), juce::dontSendNotification);
         midKnob.setValue (state.eqMidDb.load(), juce::dontSendNotification);
         highKnob.setValue (state.eqHighDb.load(), juce::dontSendNotification);
+        gainKnob.setValue (state.compGainDb.load(), juce::dontSendNotification);
+        reductionKnob.setValue (state.compReduction.load(), juce::dontSendNotification);
         muteButton.setToggleState (state.muted.load(), juce::dontSendNotification);
         soloButton.setToggleState (state.solo.load(), juce::dontSendNotification);
     }
@@ -806,31 +805,74 @@ public:
         g.setColour (juce::Colour (0xff7d848d));
         for (int i = 0; i < 3; ++i)
             g.fillEllipse (5.0f, (float) (4 + i * 5), 2.0f, 2.0f);
+        // Divider between the EQ and compressor groups, max width only.
+        if (! compDivider.isEmpty())
+        {
+            g.setColour (juce::Colour (0xff454a51));
+            g.fillRect (compDivider);
+        }
     }
 
     void resized() override
     {
+        const int w = getWidth();
         auto area = getLocalBounds().reduced (4);
+        // The knob row gets what is left after name, volume, and meter.
+        // At the default 150px lane that is 86px — room for full-size knobs.
+        const int knobH = area.getHeight() - 22 - 24 - 10;
+        const bool showEq = w >= 300 && knobH >= 54;
+        const bool showComp = w >= 440 && knobH >= 54;
+        lowKnob.setVisible (showEq);
+        lowLabel.setVisible (showEq);
+        midKnob.setVisible (showEq);
+        midLabel.setVisible (showEq);
+        highKnob.setVisible (showEq);
+        highLabel.setVisible (showEq);
+        gainKnob.setVisible (showComp);
+        gainLabel.setVisible (showComp);
+        reductionKnob.setVisible (showComp);
+        reductionLabel.setVisible (showComp);
+        compDivider = juce::Rectangle<int>();
+        // Name row: grip, name, M, S. Always visible.
         auto nameRow = area.removeFromTop (22);
         nameRow.removeFromLeft (12); // room for the reorder grip box
         soloButton.setBounds (nameRow.removeFromRight (28).reduced (1));
         muteButton.setBounds (nameRow.removeFromRight (28).reduced (1));
         nameLabel.setBounds (nameRow);
-        volumeSlider.setBounds (area.removeFromTop (24).reduced (0, 2));
-        // EQ sits right next to the volume control, always visible — never hidden.
-        auto knobs = area.removeFromTop (58);
-        const int kw = knobs.getWidth() / 3;
-        auto col1 = knobs.removeFromLeft (kw);
-        lowLabel.setBounds (col1.removeFromTop (14));
-        lowKnob.setBounds (col1);
-        auto col2 = knobs.removeFromLeft (kw);
-        midLabel.setBounds (col2.removeFromTop (14));
-        midKnob.setBounds (col2);
-        auto col3 = knobs;
-        highLabel.setBounds (col3.removeFromTop (14));
-        highKnob.setBounds (col3);
-        panSlider.setBounds (area.removeFromTop (24).reduced (0, 2));
-        meter.setBounds (area.removeFromTop (10));
+        if (showEq)
+        {
+            // Wide: volume fader on its own slim row, pan joins the knob
+            // row with the EQ (and the compressor at max width), so every
+            // knob is full size.
+            volumeSlider.setBounds (area.removeFromTop (24).reduced (0, 2));
+            meter.setBounds (area.removeFromBottom (10));
+            auto knobs = area.withHeight (juce::jmin (72, area.getHeight()));
+            knobs.setY (area.getY() + (area.getHeight() - knobs.getHeight()) / 2);
+            const int n = showComp ? 6 : 4;
+            const int kw = knobs.getWidth() / n;
+            placeKnob (knobs.removeFromLeft (kw), panKnobLabel, panKnob);
+            placeKnob (knobs.removeFromLeft (kw), lowLabel, lowKnob);
+            placeKnob (knobs.removeFromLeft (kw), midLabel, midKnob);
+            placeKnob (knobs.removeFromLeft (kw), highLabel, highKnob);
+            if (showComp)
+            {
+                compDivider = juce::Rectangle<int> (knobs.getX(), knobs.getY(), 1, knobs.getHeight());
+                placeKnob (knobs.removeFromLeft (kw), gainLabel, gainKnob);
+                placeKnob (knobs, reductionLabel, reductionKnob);
+            }
+        }
+        else
+        {
+            // Standard width: name + volume + pan knob only. Centre the
+            // short block in the lane instead of leaving a void below it.
+            area.removeFromTop (juce::jmax (0, (area.getHeight() - 64 - 10) / 2));
+            auto volRow = area.removeFromTop (64);
+            auto panCol = volRow.removeFromRight (56);
+            panKnobLabel.setBounds (panCol.removeFromTop (14));
+            panKnob.setBounds (panCol);
+            volumeSlider.setBounds (volRow.reduced (0, 20));
+            meter.setBounds (area.removeFromTop (10));
+        }
     }
 
     void sliderValueChanged (juce::Slider* s) override
@@ -843,7 +885,7 @@ public:
             if (v < 3.0) { v = 0.0; s->setValue (0.0, juce::dontSendNotification); }
             state.volume.store ((float) (v / 100.0));
         }
-        else if (s == &panSlider)
+        else if (s == &panKnob)
         {
             double v = s->getValue();
             if (std::abs (v) < 5.0) { v = 0.0; s->setValue (0.0, juce::dontSendNotification); }
@@ -852,6 +894,8 @@ public:
         else if (s == &lowKnob) state.eqLowDb.store ((float) s->getValue());
         else if (s == &midKnob) state.eqMidDb.store ((float) s->getValue());
         else if (s == &highKnob) state.eqHighDb.store ((float) s->getValue());
+        else if (s == &gainKnob) state.compGainDb.store ((float) s->getValue());
+        else if (s == &reductionKnob) state.compReduction.store ((float) s->getValue());
     }
 
     void buttonClicked (juce::Button* b) override
@@ -861,6 +905,11 @@ public:
     }
 
 private:
+    void placeKnob (juce::Rectangle<int> area, juce::Label& label, juce::Slider& knob)
+    {
+        label.setBounds (area.removeFromTop (14));
+        knob.setBounds (area);
+    }
     void setupKnob (juce::Slider& knob, juce::Label& label, const juce::String& name)
     {
         label.setText (name, juce::dontSendNotification);
@@ -879,11 +928,12 @@ private:
     TrackState& state;
     LevelMeter meter;
     bool selected = false;
-    juce::Label nameLabel, volLabel, panLabel, meterLabel, eqLabel;
-    juce::Label lowLabel, midLabel, highLabel;
+    juce::Label nameLabel;
+    juce::Label lowLabel, midLabel, highLabel, panKnobLabel, gainLabel, reductionLabel;
     juce::TextButton muteButton, soloButton;
-    juce::Slider volumeSlider, panSlider;
-    juce::Slider lowKnob, midKnob, highKnob;
+    juce::Slider volumeSlider;
+    juce::Slider panKnob, lowKnob, midKnob, highKnob, gainKnob, reductionKnob;
+    juce::Rectangle<int> compDivider; // divider between EQ and compressor, max width only
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (TrackStripComponent)
 };
@@ -1007,16 +1057,17 @@ public:
         return h;
     }
     void setOnTrackSelect (std::function<void (int)> cb) { onTrackSelect = std::move (cb); }
-    void setOnTrackMenu (std::function<void (int, juce::Point<int>)> cb) { onTrackMenu = std::move (cb); }
+    void setOnAddTrack (std::function<void()> cb) { onAddTrack = std::move (cb); }
     void setOnStructureChanged (std::function<void()> cb) { onStructureChanged = std::move (cb); }
     void setOnDeleteTrack (std::function<void()> cb) { onDeleteTrack = std::move (cb); }
 
-    enum class Tool { Select, Razor };
+    enum class Tool { Select, Razor, Pencil };
     void setTool (Tool t)
     {
         activeTool = t;
         setMouseCursor (t == Tool::Razor ? juce::MouseCursor::CrosshairCursor
-                                        : juce::MouseCursor::NormalCursor);
+                        : t == Tool::Pencil ? pencilCursor()
+                                            : juce::MouseCursor::NormalCursor);
         repaint();
     }
 
@@ -1594,7 +1645,8 @@ public:
         if (e.y < kLoopBarH + kRulerH) { rulerMouseDown (e); return; }
         const int ti = trackAtY (e.y);
         if (ti >= 0 && onTrackSelect != nullptr) onTrackSelect (ti);
-        // Right-click: clip menu on a clip, track menu on an empty lane.
+        // Right-click: clip menu on a clip, add a track on empty space.
+        // (The track menu lives on the track header's right-click.)
         if (e.mods.isRightButtonDown())
         {
             std::shared_ptr<Clip> hit = clipAt (e.x, e.y);
@@ -1605,10 +1657,9 @@ public:
                 repaint();
                 showClipMenu (hit, ti, e.getScreenPosition());
             }
-            else if (ti >= 0)
+            else if (onAddTrack != nullptr)
             {
-                selectedTrack = ti;
-                if (onTrackMenu != nullptr) onTrackMenu (ti, e.getScreenPosition());
+                onAddTrack();
             }
             return;
         }
@@ -1629,6 +1680,9 @@ public:
             if (ti >= 0) splitClipAt (ti, xToSeconds (e.x));
             return;
         }
+        // Pencil tool: draws MIDI regions when they land. The tool is here
+        // now; regions come later. A click only selects the track.
+        if (activeTool == Tool::Pencil) return;
         std::shared_ptr<Clip> hit = clipAt (e.x, e.y);
         if (hit != nullptr)
         {
@@ -1674,6 +1728,7 @@ public:
                 if (copy == nullptr) { cancelEdit(); return; }
                 dragClips = { { copy, copy->startSample.load() } };
                 dragStartX = e.x;
+                dragTrack = ti;
                 draggingClip = true;
                 repaint();
                 return;
@@ -1699,6 +1754,7 @@ public:
                         dragClips.push_back ({ c, c->startSample.load() });
             }
             dragStartX = e.x;
+            dragTrack = ti;
             draggingClip = true;
             beginEdit();
         }
@@ -1748,6 +1804,10 @@ public:
         if (draggingClip && ! dragClips.empty())
         {
             const double rate = player.getRate();
+            // Drag onto another lane moves the clips to that track.
+            const int targetTrack = trackAtY (e.y);
+            if (targetTrack >= 0 && targetTrack != dragTrack)
+                moveDraggedClipsToTrack (targetTrack);
             const double dxSec = (e.x - dragStartX) / pxPerSec;
             for (auto& [clip, origStart] : dragClips)
             {
@@ -1791,6 +1851,7 @@ public:
         trimEdge = TrimEdge::none;
         lastTrimApplied = -1; lastTrimTarget = -1;
         draggingClip = false;
+        dragTrack = -1;
         dragClips.clear();
         if (marqueeActive)
         {
@@ -1805,6 +1866,7 @@ public:
     {
         // Over the loop bar the cursor is a pencil: that strip edits loop points.
         if (e.y < kLoopBarH || loopDrag != LoopDrag::none) { setMouseCursor (pencilCursor()); return; }
+        if (activeTool == Tool::Pencil) { setMouseCursor (pencilCursor()); return; }
         if (e.y < kLoopBarH + kRulerH || activeTool != Tool::Select) { setMouseCursor (juce::MouseCursor::NormalCursor); return; }
         std::shared_ptr<Clip> hit = clipAt (e.x, e.y);
         if (hit == nullptr) { setMouseCursor (juce::MouseCursor::NormalCursor); return; }
@@ -2260,6 +2322,36 @@ public:
         copy->buildPeaks();
         return copy;
     }
+    // Drag a clip onto another lane: move it (and any other selected clips)
+    // to that track, keeping its time position. Copy-on-write lists, so the
+    // audio thread only ever sees complete snapshots.
+    void moveDraggedClipsToTrack (int targetTrack)
+    {
+        if (targetTrack < 0 || targetTrack >= (int) tracks.size() || targetTrack == dragTrack) return;
+        for (auto& entry : dragClips)
+        {
+            std::shared_ptr<Clip>& clip = entry.first;
+            for (auto& t : tracks)
+            {
+                bool found = false;
+                for (auto& c : *t->loadClips())
+                    if (c == clip) { found = true; break; }
+                if (found)
+                {
+                    t->modifyClips ([&] (auto& list)
+                    {
+                        list.erase (std::remove (list.begin(), list.end(), clip), list.end());
+                    });
+                    break;
+                }
+            }
+            tracks[(size_t) targetTrack]->modifyClips ([&] (auto& list) { list.push_back (clip); });
+        }
+        dragTrack = targetTrack;
+        selectedTrack = targetTrack;
+        if (onTrackSelect != nullptr) onTrackSelect (targetTrack);
+        updateTotalEnd();
+    }
     // Alt-drag copy: same position as the original.
     std::shared_ptr<Clip> copyClipInPlace (const std::shared_ptr<Clip>& clip, int trackIndex)
     {
@@ -2509,7 +2601,7 @@ private:
     std::function<void()> onStructureChanged;
     std::function<void()> onDeleteTrack;
     std::function<void (double)> onZoomChanged;
-    std::function<void (int, juce::Point<int>)> onTrackMenu;
+    std::function<void()> onAddTrack;
     std::unique_ptr<ClipRenameWindow> renameWindow;
     double pxPerSec = 100.0;
     int selectedId = -1;
@@ -2518,6 +2610,7 @@ private:
     Tool activeTool = Tool::Select;
     std::vector<std::pair<std::shared_ptr<Clip>, int64_t>> dragClips;
     int dragStartX = 0;
+    int dragTrack = -1; // track the dragged clips currently live on
     bool draggingClip = false;
     enum class TrimEdge { none, left, right };
     TrimEdge trimEdge = TrimEdge::none;
@@ -2594,7 +2687,7 @@ protected:
 class IconButton : public juce::Button
 {
 public:
-    enum class Icon { Return, Rewind, Stop, Play, FastForward, Loop, Pointer, Razor };
+    enum class Icon { Return, Rewind, Stop, Play, FastForward, Loop, Pointer, Razor, Pencil };
 
     IconButton (Icon k) : juce::Button (""), icon (k) {}
 
@@ -2671,6 +2764,13 @@ private:
                 p.addQuadrilateral (cx + 1.0f, b.getY() + 2.0f, cx + 7.0f, b.getY() + 5.0f,
                                     cx - 2.0f, b.getY() + 14.0f, cx - 7.0f, b.getY() + 11.0f);
                 break;
+            case Icon::Pencil:
+                // Diagonal pencil: body + lead tip at the lower-left end.
+                p.addQuadrilateral (cx + 2.0f, b.getY() + 1.0f, cx + 7.0f, b.getY() + 6.0f,
+                                    cx - 3.0f, b.getY() + 15.0f, cx - 8.0f, b.getY() + 10.0f);
+                p.addTriangle (cx - 8.0f, b.getY() + 10.0f, cx - 3.0f, b.getY() + 15.0f,
+                               cx - 8.0f, b.getY() + 15.0f);
+                break;
         }
         g.fillPath (p);
     }
@@ -2734,6 +2834,19 @@ public:
         masterSlider.addListener (this);
         addAndMakeVisible (masterSlider);
 
+        // Zoom lives here now, not in the top bar: it belongs with the
+        // transport, next to the master fader.
+        zoomCaption.setText ("Zoom", juce::dontSendNotification);
+        zoomCaption.setFont (10.0f);
+        zoomCaption.setJustificationType (juce::Justification::centred);
+        addAndMakeVisible (zoomCaption);
+        zoomSlider.setSliderStyle (juce::Slider::LinearHorizontal);
+        zoomSlider.setRange (20.0, 400.0, 1.0);
+        zoomSlider.setValue (100.0, juce::dontSendNotification);
+        zoomSlider.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+        zoomSlider.addListener (this);
+        addAndMakeVisible (zoomSlider);
+
         browserButton.setButtonText ("Browser");
         browserButton.setClickingTogglesState (true);
         browserButton.addListener (this);
@@ -2761,7 +2874,7 @@ public:
         browserButton.setBounds (area.removeFromRight (84).reduced (2));
         mixerButton.setBounds (area.removeFromRight (84).reduced (2));
         // Centre the transport group; the Browser button stays at the right.
-        const int groupW = 44 + 44 + 44 + 48 + 44 + 48 + 56 + 84 + 140;
+        const int groupW = 44 + 44 + 44 + 48 + 44 + 48 + 56 + 84 + 140 + 160;
         auto group = area.withWidth (juce::jmin (groupW, area.getWidth()));
         group.setX (area.getX() + (area.getWidth() - group.getWidth()) / 2);
         auto btn = [&] (juce::Button& b, int w) { b.setBounds (group.removeFromLeft (w).reduced (2)); };
@@ -2778,6 +2891,9 @@ public:
         auto masterCol = group.removeFromLeft (140);
         masterCaption.setBounds (masterCol.removeFromTop (14));
         masterSlider.setBounds (masterCol);
+        auto zoomCol = group.removeFromLeft (160);
+        zoomCaption.setBounds (zoomCol.removeFromTop (14));
+        zoomSlider.setBounds (zoomCol);
     }
 
     void buttonClicked (juce::Button* b) override
@@ -2833,10 +2949,13 @@ public:
     void sliderValueChanged (juce::Slider* s) override
     {
         if (s == &masterSlider) state.masterVolume.store ((float) (s->getValue() / 100.0));
+        else if (s == &zoomSlider && onZoomChanged != nullptr) onZoomChanged (s->getValue());
     }
 
     void setBrowserOpen (bool open) { browserButton.setToggleState (open, juce::dontSendNotification); }
     void setMixerOpen (bool open) { mixerButton.setToggleState (open, juce::dontSendNotification); }
+    void setZoomValue (double v) { zoomSlider.setValue (v, juce::dontSendNotification); }
+    void setOnZoomChanged (std::function<void (double)> cb) { onZoomChanged = std::move (cb); }
 
     void timerCallback() override
     {
@@ -2875,9 +2994,10 @@ private:
     juce::TextButton metronomeButton, browserButton, mixerButton;
     double lastTapTime = -1.0;
     std::vector<double> tapTimes;
-    juce::Label tempoCaption, masterCaption;
+    juce::Label tempoCaption, masterCaption, zoomCaption;
     TempoLabel tempoLabel;
-    juce::Slider masterSlider;
+    juce::Slider masterSlider, zoomSlider;
+    std::function<void (double)> onZoomChanged;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (TransportBarComponent)
 };
@@ -3100,6 +3220,10 @@ public:
             "Drag the grip at a track header's left edge  Reorder the track\n"
             "Double-click the tempo  Type a BPM (wheel nudges it)\n"
             "Hold Shift while dragging  Bypass grid snap\n"
+            "Drag a track header's right edge  Widen it (EQ, then compressor)\n"
+            "Right-click empty timeline  Add a track\n"
+            "Drag a clip to another lane  Move it to that track\n"
+            "Pencil tool  Draw MIDI regions (coming soon)\n"
             "Double-click a plugin slot  Open its editor\n"));
         setContentOwned (&text, false);
         setResizable (true, true);
@@ -3810,6 +3934,40 @@ public:
     std::function<void (int, int)> onReorderTrack;
     std::function<void (int, juce::Point<int>)> onTrackMenu;
 
+    // Drag bar on the header's right edge: drag left/right to widen the
+    // track headers (adaptive header: EQ, then compressor, appear).
+    struct HeaderResizeBar : public juce::Component
+    {
+        std::function<void()> onDragStart;
+        std::function<void (int)> onDragDelta; // pixels dragged since mouseDown
+        std::function<void()> onDragEnd;
+        void paint (juce::Graphics& g) override
+        {
+            g.fillAll (juce::Colour (0xff2e3238));
+            g.setColour (juce::Colour (0xff454a51));
+            g.fillRect (2, 0, 2, getHeight());
+        }
+        void mouseEnter (const juce::MouseEvent&) override
+        {
+            setMouseCursor (juce::MouseCursor::LeftRightResizeCursor);
+        }
+        void mouseDown (const juce::MouseEvent& e) override
+        {
+            dragStartX = e.getScreenX();
+            if (onDragStart != nullptr) onDragStart();
+        }
+        void mouseDrag (const juce::MouseEvent& e) override
+        {
+            if (onDragDelta != nullptr) onDragDelta (e.getScreenX() - dragStartX);
+        }
+        void mouseUp (const juce::MouseEvent&) override
+        {
+            if (onDragEnd != nullptr) onDragEnd();
+        }
+    private:
+        int dragStartX = 0;
+    };
+
     TracksAreaComponent (TimelineComponent& tl, std::vector<std::shared_ptr<Track>>& t)
         : timeline (tl), tracks (t)
     {
@@ -3819,6 +3977,19 @@ public:
         timelineViewport.setViewedComponent (&timeline, false);
         timelineViewport.setScrollBarsShown (false, true); // horizontal timeline scrolling
         addAndMakeVisible (timelineViewport);
+        headerWidth = juce::jlimit (160, 520, getSimpleDAWSettings().getIntValue ("headerWidth", 240));
+        headerResizeBar.onDragStart = [this] { dragStartHeaderWidth = headerWidth; };
+        headerResizeBar.onDragDelta = [this] (int d)
+        {
+            headerWidth = juce::jlimit (160, 520, dragStartHeaderWidth + d);
+            resized();
+        };
+        headerResizeBar.onDragEnd = [this]
+        {
+            getSimpleDAWSettings().setValue ("headerWidth", headerWidth);
+            getSimpleDAWSettings().saveIfNeeded();
+        };
+        addAndMakeVisible (headerResizeBar);
     }
 
     void rebuildStrips()
@@ -3881,7 +4052,7 @@ public:
     void resized() override
     {
         auto area = getLocalBounds();
-        auto left = area.removeFromLeft (240);
+        auto left = area.removeFromLeft (headerWidth);
         addButton.setBounds (left.removeFromTop (TimelineComponent::kLoopBarH + TimelineComponent::kRulerH).reduced (2));
         for (int i = 0; i < (int) strips.size(); ++i)
             strips[(size_t) i]->setBounds (left.removeFromTop (timeline.laneHeight (i)));
@@ -3889,6 +4060,10 @@ public:
         timeline.setSize (juce::jmax (timelineViewport.getWidth(), timeline.getWidth()),
                           getHeight());
         timeline.updateSize();
+        headerResizeBar.setBounds (headerWidth - 3, 0, 6, getHeight());
+        // Strips are created after the bar, so they sit above it — bring
+        // the bar back to the front, or the drag never reaches it.
+        headerResizeBar.toFront (false);
     }
 
     int totalHeight() const
@@ -3925,6 +4100,9 @@ private:
     std::vector<std::shared_ptr<Track>>& tracks;
     juce::TextButton addButton;
     juce::Viewport timelineViewport;
+    HeaderResizeBar headerResizeBar;
+    int headerWidth = 240;
+    int dragStartHeaderWidth = 240;
     std::vector<std::unique_ptr<TrackStripComponent>> strips;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (TracksAreaComponent)
 };
@@ -3932,7 +4110,6 @@ private:
 //==============================================================================
 class MainComponent : public juce::Component,
                       public juce::Button::Listener,
-                      public juce::Slider::Listener,
                       public juce::ComboBox::Listener,
                       public juce::MenuBarModel,
                       public juce::Timer
@@ -3986,25 +4163,20 @@ public:
         clipPlayer.setGlobalState (&globalState);
         selectButton.setClickingTogglesState (true);
         razorButton.setClickingTogglesState (true);
+        pencilButton.setClickingTogglesState (true);
         selectButton.setToggleState (true, juce::dontSendNotification);
         selectButton.addListener (this);
         razorButton.addListener (this);
+        pencilButton.addListener (this);
         addAndMakeVisible (selectButton);
         addAndMakeVisible (razorButton);
+        addAndMakeVisible (pencilButton);
         deleteButton.setButtonText ("Delete");
         deleteButton.addListener (this);
         addAndMakeVisible (deleteButton);
         addTrackButton.setButtonText ("+");
         addTrackButton.addListener (this);
         addAndMakeVisible (addTrackButton);
-        zoomLabel.setText ("Zoom", juce::dontSendNotification);
-        addAndMakeVisible (zoomLabel);
-        zoomSlider.setSliderStyle (juce::Slider::LinearHorizontal);
-        zoomSlider.setRange (20.0, 400.0, 1.0);
-        zoomSlider.setValue (100.0, juce::dontSendNotification);
-        zoomSlider.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
-        zoomSlider.addListener (this);
-        addAndMakeVisible (zoomSlider);
         snapToggle.setButtonText ("Snap");
         snapToggle.setClickingTogglesState (true);
         snapToggle.setToggleState (true, juce::dontSendNotification);
@@ -4037,8 +4209,9 @@ public:
         tracksArea.onTrackRenamed = [this] { mixer.rebuild(); };
         tracksArea.onReorderTrack = [this] (int from, int to) { moveTrack (from, to); };
         tracksArea.onTrackMenu = [this] (int i, juce::Point<int> p) { showTrackMenu (i, p); };
-        timeline.setOnTrackMenu ([this] (int i, juce::Point<int> p) { showTrackMenu (i, p); });
-        timeline.setOnZoomChanged ([this] (double v) { zoomSlider.setValue (v, juce::dontSendNotification); });
+        timeline.setOnAddTrack ([this] { addTrack(); });
+        timeline.setOnZoomChanged ([this] (double v) { transport.setZoomValue (v); });
+        transport.setOnZoomChanged ([this] (double v) { timeline.setPixelsPerSecond (v); });
         tracksViewport.setViewedComponent (&tracksArea, false);
         tracksViewport.setScrollBarsShown (true, false); // vertical scrolling
         addAndMakeVisible (tracksViewport);
@@ -5184,9 +5357,8 @@ public:
         auto top = area.removeFromTop (44);
         selectButton.setBounds (top.removeFromLeft (44).reduced (4));
         razorButton.setBounds (top.removeFromLeft (44).reduced (4));
+        pencilButton.setBounds (top.removeFromLeft (44).reduced (4));
         deleteButton.setBounds (top.removeFromLeft (80).reduced (4));
-        zoomLabel.setBounds (top.removeFromLeft (45).reduced (4));
-        zoomSlider.setBounds (top.removeFromLeft (160).reduced (4));
         snapToggle.setBounds (top.removeFromLeft (56).reduced (4));
         snapBox.setBounds (top.removeFromLeft (72).reduced (4));
         audioButton.setBounds (top.removeFromLeft (64).reduced (4));
@@ -5231,6 +5403,7 @@ public:
     {
         if (b == &selectButton) setTool (TimelineComponent::Tool::Select);
         else if (b == &razorButton) setTool (TimelineComponent::Tool::Razor);
+        else if (b == &pencilButton) setTool (TimelineComponent::Tool::Pencil);
         else if (b == &addTrackButton) addTrack();
         else if (b == &snapToggle) timeline.setSnapEnabled (snapToggle.getToggleState());
         else if (b == &followButton) followPlayhead = followButton.getToggleState();
@@ -5243,11 +5416,7 @@ public:
         timeline.setTool (t);
         selectButton.setToggleState (t == TimelineComponent::Tool::Select, juce::dontSendNotification);
         razorButton.setToggleState (t == TimelineComponent::Tool::Razor, juce::dontSendNotification);
-    }
-
-    void sliderValueChanged (juce::Slider* s) override
-    {
-        if (s == &zoomSlider) timeline.setPixelsPerSecond (s->getValue());
+        pencilButton.setToggleState (t == TimelineComponent::Tool::Pencil, juce::dontSendNotification);
     }
 
     void comboBoxChanged (juce::ComboBox* box) override
@@ -5376,11 +5545,10 @@ private:
     juce::MenuBarComponent menuBar;
     IconButton selectButton { IconButton::Icon::Pointer };
     IconButton razorButton { IconButton::Icon::Razor };
+    IconButton pencilButton { IconButton::Icon::Pencil };
     juce::TextButton deleteButton, addTrackButton, audioButton;
-    juce::Label zoomLabel;
     juce::TextButton snapToggle, followButton;
     bool followPlayhead = true;
-    juce::Slider zoomSlider;
     juce::ComboBox snapBox;
     int selectedTrack = 0;
     bool browserOpen = false;
@@ -5418,93 +5586,425 @@ private:
 // and Open buttons under it, Recent Files on the left, Setup in the centre,
 // Tips on the right. A click on a recent song opens it at once. Autosaves
 // left by a crash show up as Recover rows above the recent list.
+//==============================================================================
+// SoundCloud feed (start page): native list of Bryce's tracks.
+// Data source: SoundCloud public pages — no API key. The app fetches the
+// profile page, reads the client_id out of its embedded __sc_hydration JSON
+// (the same id SoundCloud's own web client uses), then calls api-v2 for the
+// user's tracks. Results + artwork are cached under the app-data folder so
+// the panel renders instantly and still shows rows offline.
+
+struct SoundCloudTrack
+{
+    juce::String title, url, artworkUrl;
+    juce::int64 id = 0;
+    int playbackCount = 0;
+    juce::Time createdAt;
+    juce::Image artwork; // loaded from cache; flat square if missing
+};
+
+static juce::File getSoundCloudCacheFile()
+{
+    return getSimpleDAWSettings().getFile().getSiblingFile ("soundcloud-cache.json");
+}
+
+static juce::File getSoundCloudArtworkDir()
+{
+    return getSimpleDAWSettings().getFile().getParentDirectory().getChildFile ("sc-artwork");
+}
+
+// One HTTP GET via the system curl binary (ships with Windows 10+ and is
+// present on Linux). JUCE's own URL class cannot do HTTPS on Linux without
+// libcurl, and adding a libcurl build dependency would risk the Windows
+// Actions build, so curl is the one code path on every platform.
+static bool fetchUrlToString (const juce::String& url, juce::String& out)
+{
+    juce::ChildProcess cp;
+    juce::StringArray args { "curl", "-s", "-L", "--max-time", "15",
+        "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+        url };
+    if (! cp.start (args)) return false;
+    out = cp.readAllProcessOutput();
+    return cp.getExitCode() == 0 && out.isNotEmpty();
+}
+
+static bool fetchUrlToFile (const juce::String& url, const juce::File& file)
+{
+    juce::ChildProcess cp;
+    juce::StringArray args { "curl", "-s", "-L", "--max-time", "15", "-o", file.getFullPathName(), url };
+    if (! cp.start (args)) return false;
+    cp.readAllProcessOutput();
+    return cp.getExitCode() == 0 && file.existsAsFile() && file.getSize() > 0;
+}
+
+// Newest first, capped at 12. Parses the api-v2 tracks response.
+static juce::Array<SoundCloudTrack> parseSoundCloudTracks (const juce::String& jsonText)
+{
+    juce::Array<SoundCloudTrack> tracks;
+    auto parsed = juce::JSON::parse (jsonText);
+    if (auto* obj = parsed.getDynamicObject())
+    {
+        if (auto* coll = obj->getProperty ("collection").getArray())
+        {
+            for (auto& v : *coll)
+            {
+                if (auto* t = v.getDynamicObject())
+                {
+                    SoundCloudTrack track;
+                    track.id = (juce::int64) t->getProperty ("id");
+                    track.title = t->getProperty ("title").toString();
+                    track.url = t->getProperty ("permalink_url").toString();
+                    track.playbackCount = (int) t->getProperty ("playback_count");
+                    track.createdAt = juce::Time::fromISO8601 (t->getProperty ("created_at").toString());
+                    track.artworkUrl = t->getProperty ("artwork_url").toString();
+                    if (track.title.isNotEmpty() && track.url.isNotEmpty())
+                        tracks.add (track);
+                }
+            }
+        }
+    }
+    std::sort (tracks.begin(), tracks.end(),
+               [] (const SoundCloudTrack& a, const SoundCloudTrack& b) { return a.createdAt > b.createdAt; });
+    while (tracks.size() > 12) tracks.removeLast();
+    return tracks;
+}
+
+// Reads client_id + user id out of the profile page's __sc_hydration JSON.
+static bool extractSoundCloudIds (const juce::String& html, juce::String& clientId, juce::String& userId)
+{
+    const int start = html.indexOf ("window.__sc_hydration");
+    if (start < 0) return false;
+    const int eq = html.indexOfChar (start, '=');
+    const int arrStart = html.indexOfChar (eq, '[');
+    const int arrEnd = html.indexOf (arrStart, "];");
+    if (arrStart < 0 || arrEnd < 0) return false;
+    auto parsed = juce::JSON::parse (html.substring (arrStart, arrEnd + 1));
+    if (auto* items = parsed.getArray())
+    {
+        for (auto& v : *items)
+        {
+            if (auto* item = v.getDynamicObject())
+            {
+                const juce::String kind = item->getProperty ("hydratable").toString();
+                if (auto* d = item->getProperty ("data").getDynamicObject())
+                {
+                    if (kind == "apiClient") clientId = d->getProperty ("id").toString();
+                    else if (kind == "user") userId = d->getProperty ("id").toString();
+                }
+            }
+        }
+    }
+    return clientId.isNotEmpty() && userId.isNotEmpty();
+}
+
+// Runs on a background thread. Returns true when fresh data was fetched
+// (and cached); false means offline or unparsable — the caller falls back
+// to the cached file.
+static bool fetchSoundCloudTracks (juce::Array<SoundCloudTrack>& out)
+{
+    juce::String html;
+    if (! fetchUrlToString ("https://soundcloud.com/prodbrycedai", html))
+        return false;
+    juce::String clientId, userId;
+    extractSoundCloudIds (html, clientId, userId);
+    if (clientId.isEmpty()) return false;
+    if (userId.isEmpty()) userId = "385123196"; // his account id, public and stable
+    juce::String apiJson;
+    if (! fetchUrlToString ("https://api-v2.soundcloud.com/users/" + userId
+                                + "/tracks?client_id=" + clientId + "&limit=20&linked_partitioning=1",
+                            apiJson))
+        return false;
+    out = parseSoundCloudTracks (apiJson);
+    if (out.isEmpty()) return false;
+    getSoundCloudCacheFile().replaceWithText (apiJson);
+    return true;
+}
+
+// Downloads missing artwork into the cache dir and loads images from disk.
+// Runs on a background thread; local reads only, so it is fast.
+static void loadSoundCloudArtwork (juce::Array<SoundCloudTrack>& tracks)
+{
+    auto dir = getSoundCloudArtworkDir();
+    dir.createDirectory();
+    for (auto& track : tracks)
+    {
+        if (track.artworkUrl.isEmpty() || track.id == 0) continue;
+        auto file = dir.getChildFile (juce::String (track.id) + ".jpg");
+        if (! file.existsAsFile())
+            fetchUrlToFile (track.artworkUrl, file);
+        if (file.existsAsFile())
+            track.artwork = juce::ImageFileFormat::loadFrom (file);
+    }
+}
+
+//==============================================================================
+// Start-page pieces: a ListBox that reports its hovered row, the two button
+// styles (filled primary / ghost secondary), the refresh icon button, and the
+// bordered feed panel. All sizes come from the spec scales: type 12/14/16,
+// spacing 8/16/24/32/48, 3 grays + 1 accent (#4A90D9).
+
+class HoverListBox : public juce::ListBox
+{
+public:
+    int hoverRow = -1;
+
+    void mouseMove (const juce::MouseEvent& e) override
+    {
+        juce::ListBox::mouseMove (e);
+        const int row = getRowContainingPosition (e.x, e.y);
+        if (row != hoverRow) { hoverRow = row; repaint(); }
+    }
+    void mouseExit (const juce::MouseEvent&) override
+    {
+        if (hoverRow != -1) { hoverRow = -1; repaint(); }
+    }
+};
+
+class StartPageButtonLookAndFeel : public juce::LookAndFeel_V4
+{
+public:
+    explicit StartPageButtonLookAndFeel (bool filled_) : filled (filled_) {}
+
+    void drawButtonBackground (juce::Graphics& g, juce::Button& b, const juce::Colour&,
+                               bool isMouseOverButton, bool isButtonDown) override
+    {
+        auto bounds = b.getLocalBounds().toFloat().reduced (0.5f);
+        if (filled)
+        {
+            // One accent, three tints: rest, hover, pressed.
+            g.setColour (isButtonDown ? juce::Colour (0xff3d7ab8)
+                        : isMouseOverButton ? juce::Colour (0xff5b9fe0)
+                                            : juce::Colour (0xff4a90d9));
+            g.fillRoundedRectangle (bounds, 10.0f);
+        }
+        else
+        {
+            if (isMouseOverButton)
+            {
+                g.setColour (juce::Colour (0xff2a2a2a));
+                g.fillRoundedRectangle (bounds, 10.0f);
+            }
+            g.setColour (juce::Colour (0xff383838));
+            g.drawRoundedRectangle (bounds, 10.0f, 1.0f);
+        }
+    }
+
+    juce::Font getTextButtonFont (juce::TextButton&, int) override
+    {
+        return juce::Font (14.0f, juce::Font::bold);
+    }
+
+    void drawButtonText (juce::Graphics& g, juce::TextButton& b, bool, bool) override
+    {
+        g.setColour (filled ? juce::Colours::white : juce::Colour (0xffe8e8e8));
+        g.setFont (getTextButtonFont (b, 0));
+        g.drawText (b.getButtonText(), b.getLocalBounds(), juce::Justification::centred, true);
+    }
+
+private:
+    bool filled;
+};
+
+// Icon-only refresh button: a circular arrow drawn with a path, no text.
+class RefreshIconButton : public juce::Button
+{
+public:
+    RefreshIconButton() : juce::Button ("") { setMouseCursor (juce::MouseCursor::PointingHandCursor); }
+
+    void paintButton (juce::Graphics& g, bool, bool isDown) override
+    {
+        const auto c = getLocalBounds().toFloat().reduced (4.0f).getCentre();
+        const float r = 7.0f;
+        const float startAngle = 0.6f;
+        const float endAngle = juce::MathConstants<float>::twoPi - 0.4f;
+        juce::Path arc;
+        arc.addArc (c.x - r, c.y - r, r * 2.0f, r * 2.0f, startAngle, endAngle);
+        g.setColour (isDown ? juce::Colour (0xffe8e8e8) : juce::Colour (0xff9a9a9a));
+        g.strokePath (arc, juce::PathStrokeType (1.5f));
+        // Arrowhead at the arc end, pointing along the direction of travel.
+        const float ex = c.x + r * std::cos (endAngle);
+        const float ey = c.y + r * std::sin (endAngle);
+        const float tx = -std::sin (endAngle), ty = std::cos (endAngle);
+        juce::Path head;
+        head.addTriangle (ex + tx * 5.0f, ey + ty * 5.0f,
+                          ex - ty * 3.5f, ey + tx * 3.5f,
+                          ex + ty * 3.5f, ey - tx * 3.5f);
+        g.fillPath (head);
+    }
+};
+
+// The feed panel: the only bordered panel on the page. The border is what
+// marks this content as foreign (from the web) rather than part of the app.
+class FeedPanel : public juce::Component
+{
+public:
+    void paint (juce::Graphics& g) override
+    {
+        auto bounds = getLocalBounds().toFloat();
+        g.setColour (juce::Colour (0xff2a2a2a));
+        g.fillRoundedRectangle (bounds, 10.0f);
+        // Subtle top edge light: one light source from above, tonal depth
+        // instead of a drop shadow.
+        juce::Path clip;
+        clip.addRoundedRectangle (bounds, 10.0f);
+        g.saveState();
+        g.reduceClipRegion (clip);
+        g.setColour (juce::Colour (0x14ffffff));
+        g.fillRect (bounds.getX(), bounds.getY(), bounds.getWidth(), 1.0f);
+        g.restoreState();
+        g.setColour (juce::Colour (0xff383838));
+        g.drawRoundedRectangle (bounds.reduced (0.5f), 10.0f, 1.0f);
+    }
+};
+
+class SoundCloudFeedModel : public juce::ListBoxModel
+{
+public:
+    juce::Array<SoundCloudTrack> tracks;
+    HoverListBox* listBox = nullptr;
+    std::function<void (const juce::String&)> onOpenTrack;
+
+    int getNumRows() override { return tracks.size(); }
+
+    void paintListBoxItem (int row, juce::Graphics& g, int w, int h, bool) override
+    {
+        if (row < 0 || row >= tracks.size()) return;
+        const auto& t = tracks.getReference (row);
+        if (listBox != nullptr && listBox->hoverRow == row)
+        {
+            g.setColour (juce::Colour (0xff323232));
+            g.fillRoundedRectangle (4.0f, 4.0f, (float) (w - 8), (float) (h - 8), 8.0f);
+        }
+        // Artwork-forward: the artwork is the content, so it leads the row.
+        juce::Rectangle<float> art (8.0f, 8.0f, 56.0f, 56.0f);
+        if (t.artwork.isValid())
+        {
+            juce::Path clip;
+            clip.addRoundedRectangle (art, 8.0f);
+            g.saveState();
+            g.reduceClipRegion (clip);
+            g.drawImageWithin (t.artwork, 8, 8, 56, 56, juce::RectanglePlacement::stretchToFit);
+            g.restoreState();
+        }
+        else
+        {
+            g.setColour (juce::Colour (0xff383838));
+            g.fillRoundedRectangle (art, 8.0f);
+        }
+        g.setColour (juce::Colour (0xffe8e8e8));
+        g.setFont (juce::Font (14.0f, juce::Font::bold));
+        g.drawText (t.title, 72, 12, w - 80, 20, juce::Justification::centredLeft, true);
+        g.setColour (juce::Colour (0xff9a9a9a));
+        g.setFont (12.0f);
+        g.drawText (juce::String (t.playbackCount) + (t.playbackCount == 1 ? " play  ·  " : " plays  ·  ")
+                        + relativeDateString (t.createdAt),
+                    72, 36, w - 80, 16, juce::Justification::centredLeft, true);
+        g.setColour (juce::Colour (0xff383838));
+        g.fillRect (0, h - 1, w, 1);
+    }
+
+    void listBoxItemClicked (int row, const juce::MouseEvent&) override
+    {
+        if (row < 0 || row >= tracks.size()) return;
+        if (onOpenTrack != nullptr) onOpenTrack (tracks.getReference (row).url);
+    }
+};
+
+//==============================================================================
 class StartPageComponent : public juce::Component,
                            public juce::ListBoxModel,
-                           public juce::Button::Listener,
-                           public juce::Timer
+                           public juce::Button::Listener
 {
 public:
     StartPageComponent (juce::AudioDeviceManager& dm,
                         std::function<void()> onNew,
                         std::function<void (const juce::File&, const juce::File&)> onOpen)
-        : deviceManager (dm), onNewSong (std::move (onNew)), onOpenSong (std::move (onOpen))
+        : deviceManager (dm), onNewSong (std::move (onNew)), onOpenSong (std::move (onOpen)),
+          filledLook (true), ghostLook (false)
     {
-        logoLabel.setText ("SimpleDAW", juce::dontSendNotification);
-        logoLabel.setFont (juce::Font (42.0f, juce::Font::bold));
-        logoLabel.setJustificationType (juce::Justification::centred);
-        addAndMakeVisible (logoLabel);
-        newButton.setButtonText ("New Song...");
+        newButton.setButtonText ("New Song");
+        newButton.setLookAndFeel (&filledLook);
         newButton.addListener (this);
         addAndMakeVisible (newButton);
-        newSubLabel.setText ("Record and Mix", juce::dontSendNotification);
-        newSubLabel.setJustificationType (juce::Justification::centred);
-        newSubLabel.setColour (juce::Label::textColourId, juce::Colours::grey);
-        addAndMakeVisible (newSubLabel);
-        openButton.setButtonText ("Open...");
+        openButton.setButtonText ("Open");
+        openButton.setLookAndFeel (&ghostLook);
         openButton.addListener (this);
         addAndMakeVisible (openButton);
-        openSubLabel.setText ("Open existing file", juce::dontSendNotification);
-        openSubLabel.setJustificationType (juce::Justification::centred);
-        openSubLabel.setColour (juce::Label::textColourId, juce::Colours::grey);
-        addAndMakeVisible (openSubLabel);
-        recentLabel.setText ("Recent Files", juce::dontSendNotification);
-        recentLabel.setFont (juce::Font (16.0f, juce::Font::bold));
+        recentLabel.setText ("RECENT", juce::dontSendNotification);
+        recentLabel.setFont (juce::Font (12.0f, juce::Font::bold));
+        recentLabel.setColour (juce::Label::textColourId, juce::Colour (0xff9a9a9a));
         addAndMakeVisible (recentLabel);
         recentList.setModel (this);
-        recentList.setRowHeight (44);
+        recentList.setRowHeight (56);
+        recentList.setColour (juce::ListBox::backgroundColourId, juce::Colours::transparentBlack);
+        recentList.setColour (juce::ListBox::outlineColourId, juce::Colours::transparentBlack);
+        recentList.getVerticalScrollBar().setColour (juce::ScrollBar::thumbColourId, juce::Colour (0xff555555));
+        recentList.getVerticalScrollBar().setColour (juce::ScrollBar::backgroundColourId, juce::Colours::transparentBlack);
+        recentList.getVerticalScrollBar().setColour (juce::ScrollBar::trackColourId, juce::Colours::transparentBlack);
         addAndMakeVisible (recentList);
-        setupLabel.setText ("Setup", juce::dontSendNotification);
-        setupLabel.setFont (juce::Font (16.0f, juce::Font::bold));
-        addAndMakeVisible (setupLabel);
-        profileLabel.setText ("j5002", juce::dontSendNotification);
-        profileLabel.setFont (juce::Font (18.0f, juce::Font::bold));
-        addAndMakeVisible (profileLabel);
-        profileSubLabel.setText ("Producer", juce::dontSendNotification);
-        profileSubLabel.setColour (juce::Label::textColourId, juce::Colours::grey);
-        addAndMakeVisible (profileSubLabel);
-        deviceLabel.setJustificationType (juce::Justification::centredLeft);
-        addAndMakeVisible (deviceLabel);
-        configureButton.setButtonText ("Configure Audio Device...");
-        configureButton.addListener (this);
-        addAndMakeVisible (configureButton);
-        tipsLabel.setText ("Tips", juce::dontSendNotification);
-        tipsLabel.setFont (juce::Font (16.0f, juce::Font::bold));
-        addAndMakeVisible (tipsLabel);
-        tipsText.setText ("Space - play / stop\nS - split clip at playhead\nCtrl+S - save song\nCtrl+Z - undo, Ctrl+Y - redo\nX - channel editor\nF5 - browser\nDrag audio files onto a lane", juce::dontSendNotification);
-        tipsText.setColour (juce::Label::textColourId, juce::Colours::lightgrey);
-        addAndMakeVisible (tipsText);
+        recentEmptyLabel.setText ("No recent songs yet", juce::dontSendNotification);
+        recentEmptyLabel.setFont (12.0f);
+        recentEmptyLabel.setColour (juce::Label::textColourId, juce::Colour (0xff9a9a9a));
+        addAndMakeVisible (recentEmptyLabel);
         versionLabel.setJustificationType (juce::Justification::centredRight);
-        versionLabel.setColour (juce::Label::textColourId, juce::Colours::grey);
+        versionLabel.setFont (12.0f);
+        versionLabel.setColour (juce::Label::textColourId, juce::Colour (0xff9a9a9a));
+        versionLabel.setText ("SimpleDAW v" + juce::JUCEApplication::getInstance()->getApplicationVersion(),
+                              juce::dontSendNotification);
         addAndMakeVisible (versionLabel);
+        feedLabel.setText ("SOUNDCLOUD", juce::dontSendNotification);
+        feedLabel.setFont (juce::Font (12.0f, juce::Font::bold));
+        feedLabel.setColour (juce::Label::textColourId, juce::Colour (0xff9a9a9a));
+        feedPanel.addAndMakeVisible (feedLabel);
+        refreshButton.addListener (this);
+        feedPanel.addAndMakeVisible (refreshButton);
+        feedModel = std::make_unique<SoundCloudFeedModel>();
+        feedModel->listBox = &feedList;
+        feedModel->onOpenTrack = [] (const juce::String& url)
+        {
+            juce::URL (url).launchInDefaultBrowser();
+        };
+        feedList.setModel (feedModel.get());
+        feedList.setRowHeight (72);
+        feedList.setColour (juce::ListBox::backgroundColourId, juce::Colours::transparentBlack);
+        feedList.setColour (juce::ListBox::outlineColourId, juce::Colours::transparentBlack);
+        feedList.getVerticalScrollBar().setColour (juce::ScrollBar::thumbColourId, juce::Colour (0xff555555));
+        feedList.getVerticalScrollBar().setColour (juce::ScrollBar::backgroundColourId, juce::Colours::transparentBlack);
+        feedList.getVerticalScrollBar().setColour (juce::ScrollBar::trackColourId, juce::Colours::transparentBlack);
+        feedPanel.addAndMakeVisible (feedList);
+        feedStatusLabel.setFont (12.0f);
+        feedStatusLabel.setColour (juce::Label::textColourId, juce::Colour (0xff9a9a9a));
+        feedPanel.addAndMakeVisible (feedStatusLabel);
+        addAndMakeVisible (feedPanel);
         rebuildRecoveryRows();
         refreshRecents();
-        refreshSetup();
-        startTimer (1000);
+        loadFeedCache();
+        startFeedFetch();
         setSize (1200, 780); // LAST: setContentOwned resizes the window to fit this component
     }
 
-    void timerCallback() override { refreshSetup(); }
-
     void resized() override
     {
-        auto area = getLocalBounds().reduced (24);
-        logoLabel.setBounds (area.removeFromTop (64));
-        auto buttons = area.removeFromTop (84);
-        buttons.removeFromLeft (juce::jmax (0, (getWidth() - 480) / 2 - 24));
-        auto newCol = buttons.removeFromLeft (220);
-        newButton.setBounds (newCol.removeFromTop (52));
-        newSubLabel.setBounds (newCol.removeFromTop (20));
-        buttons.removeFromLeft (40);
-        auto openCol = buttons.removeFromLeft (220);
-        openButton.setBounds (openCol.removeFromTop (52));
-        openSubLabel.setBounds (openCol.removeFromTop (20));
-        area.removeFromTop (12);
-        auto cols = area;
-        auto left = cols.removeFromLeft (getWidth() / 3);
-        auto centre = cols.removeFromLeft (getWidth() / 3);
+        auto area = getLocalBounds().reduced (32);
+        auto versionStrip = area.removeFromBottom (24);
+        versionLabel.setBounds (versionStrip.removeFromRight (200));
+        // Two columns only: RECENT takes the freed space, the SoundCloud
+        // panel keeps its width (348). No SETUP column — audio config lives
+        // in the Options menu (audio device, VST locations).
+        const int gap = 24;
+        const int rightW = 348;
+        auto right = area.removeFromRight (rightW);
+        area.removeFromRight (gap);
+        auto left = area;
+
+        auto actions = left.removeFromTop (44);
+        newButton.setBounds (actions.removeFromLeft (200));
+        actions.removeFromLeft (16);
+        openButton.setBounds (actions.removeFromLeft (200));
+        left.removeFromTop (48);
         if (! recoveryRows.empty())
         {
-            auto rec = left.removeFromTop (28 + (int) recoveryRows.size() * 36);
+            auto rec = left.removeFromTop (24 + (int) recoveryRows.size() * 36);
             recoveryLabel.setBounds (rec.removeFromTop (24));
             for (auto& row : recoveryRows)
             {
@@ -5515,17 +6015,19 @@ public:
             }
             left.removeFromTop (8);
         }
-        recentLabel.setBounds (left.removeFromTop (28));
+        recentLabel.setBounds (left.removeFromTop (24));
         recentList.setBounds (left);
-        setupLabel.setBounds (centre.removeFromTop (28));
-        profileLabel.setBounds (centre.removeFromTop (28));
-        profileSubLabel.setBounds (centre.removeFromTop (20));
-        centre.removeFromTop (12);
-        deviceLabel.setBounds (centre.removeFromTop (44));
-        configureButton.setBounds (centre.removeFromTop (30).removeFromLeft (200));
-        tipsLabel.setBounds (cols.removeFromTop (28));
-        tipsText.setBounds (cols.removeFromTop (180));
-        versionLabel.setBounds (getWidth() - 224, getHeight() - 28, 200, 20);
+        recentEmptyLabel.setBounds (recentList.getX(), recentList.getY(), recentList.getWidth(), 20);
+
+        feedPanel.setBounds (right);
+        const int pw = feedPanel.getWidth(), ph = feedPanel.getHeight();
+        feedLabel.setBounds (16, 12, 200, 20);
+        refreshButton.setBounds (pw - 40, 10, 24, 24);
+        feedList.setBounds (16, 40, pw - 32, ph - 56);
+        if (feedModel != nullptr && feedModel->tracks.isEmpty())
+            feedStatusLabel.setBounds (16, 40, pw - 32, 20);
+        else
+            feedStatusLabel.setBounds (16, ph - 28, pw - 32, 16);
     }
 
     void paint (juce::Graphics& g) override
@@ -5537,15 +6039,26 @@ public:
     void paintListBoxItem (int row, juce::Graphics& g, int w, int h, bool selected) override
     {
         if (row < 0 || row >= (int) recents.size()) return;
-        if (selected) g.fillAll (juce::Colour (0xff2a5a8a));
+        if (selected)
+        {
+            g.setColour (juce::Colour (0xff2a5a8a));
+            g.fillRoundedRectangle (4.0f, 4.0f, (float) (w - 8), (float) (h - 8), 8.0f);
+        }
+        else if (recentList.hoverRow == row)
+        {
+            g.setColour (juce::Colour (0xff2a2a2a));
+            g.fillRoundedRectangle (4.0f, 4.0f, (float) (w - 8), (float) (h - 8), 8.0f);
+        }
         juce::File f (recents[(size_t) row]);
-        g.setColour (juce::Colours::white);
-        g.setFont (14.0f);
-        g.drawText (f.getFileNameWithoutExtension(), 8, 4, w - 16, 20, juce::Justification::centredLeft, true);
-        g.setColour (juce::Colours::grey);
-        g.setFont (11.0f);
-        g.drawText (f.getFullPathName() + "  -  " + relativeDateString (f.getLastModificationTime()),
-                    8, 24, w - 16, 16, juce::Justification::centredLeft, true);
+        g.setColour (juce::Colour (0xffe8e8e8));
+        g.setFont (juce::Font (14.0f, juce::Font::bold));
+        g.drawText (f.getFileNameWithoutExtension(), 8, 6, w - 16, 20, juce::Justification::centredLeft, true);
+        g.setColour (juce::Colour (0xff9a9a9a));
+        g.setFont (12.0f);
+        g.drawText (f.getFullPathName() + "  ·  " + relativeDateString (f.getLastModificationTime()),
+                    8, 30, w - 16, 16, juce::Justification::centredLeft, true);
+        g.setColour (juce::Colour (0xff383838));
+        g.fillRect (0, h - 1, w, 1);
     }
     void listBoxItemClicked (int row, const juce::MouseEvent&) override
     {
@@ -5577,12 +6090,9 @@ public:
                     if (f != juce::File() && onOpenSong != nullptr) onOpenSong (f, juce::File());
                 });
         }
-        else if (b == &configureButton)
+        else if (b == &refreshButton)
         {
-            if (audioWindow == nullptr)
-                audioWindow = std::make_unique<AudioSettingsWindow> (deviceManager);
-            audioWindow->setVisible (true);
-            audioWindow->toFront (true);
+            startFeedFetch();
         }
         else
         {
@@ -5624,11 +6134,15 @@ private:
             row->label = std::make_unique<juce::Label>();
             row->label->setText ("Recovered: " + (project == juce::File() ? juce::String ("Untitled")
                                    : project.getFileNameWithoutExtension()), juce::dontSendNotification);
+            row->label->setFont (14.0f);
+            row->label->setColour (juce::Label::textColourId, juce::Colour (0xffe8e8e8));
             addAndMakeVisible (row->label.get());
             row->recoverButton = std::make_unique<juce::TextButton> ("Recover");
+            row->recoverButton->setLookAndFeel (&ghostLook);
             row->recoverButton->addListener (this);
             addAndMakeVisible (row->recoverButton.get());
             row->discardButton = std::make_unique<juce::TextButton> ("Discard");
+            row->discardButton->setLookAndFeel (&ghostLook);
             row->discardButton->addListener (this);
             addAndMakeVisible (row->discardButton.get());
             recoveryRows.push_back (std::move (row));
@@ -5642,8 +6156,9 @@ private:
             if (autosave.existsAsFile() && autosave.getLastModificationTime() > project.getLastModificationTime())
                 addRow (autosave, project);
         }
-        recoveryLabel.setText (recoveryRows.empty() ? "" : "Recovered autosaves", juce::dontSendNotification);
-        recoveryLabel.setFont (juce::Font (16.0f, juce::Font::bold));
+        recoveryLabel.setText (recoveryRows.empty() ? "" : "RECOVERED", juce::dontSendNotification);
+        recoveryLabel.setFont (juce::Font (12.0f, juce::Font::bold));
+        recoveryLabel.setColour (juce::Label::textColourId, juce::Colour (0xff9a9a9a));
         addAndMakeVisible (recoveryLabel);
     }
     void refreshRecents()
@@ -5651,42 +6166,92 @@ private:
         recents.clear();
         for (auto& path : getRecentSongFiles())
             if (juce::File (path).existsAsFile()) recents.add (path);
+        recentEmptyLabel.setVisible (recents.isEmpty());
         recentList.updateContent();
         recentList.repaint();
     }
-    void refreshSetup()
+    // SoundCloud feed: cached rows render at once, then a background fetch
+    // refreshes them in place. Offline shows cached rows + one quiet line.
+    void loadFeedCache()
     {
-        juce::String text;
-        if (auto* d = deviceManager.getCurrentAudioDevice())
-            text = d->getName() + "\n" + juce::String (d->getCurrentSampleRate(), 1) + " Hz  -  "
-                 + juce::String (d->getCurrentBufferSizeSamples()) + " samples buffer";
-        else
-            text = "No audio device";
-        if (text != lastSetupText)
+        auto cacheFile = getSoundCloudCacheFile();
+        if (! cacheFile.existsAsFile()) return;
+        feedModel->tracks = parseSoundCloudTracks (cacheFile.loadFileAsString());
+        loadSoundCloudArtwork (feedModel->tracks);
+        feedList.updateContent();
+        feedList.repaint();
+    }
+    void startFeedFetch()
+    {
+        if (feedFetching.exchange (true)) return;
+        updateFeedStatus();
+        juce::Component::SafePointer<StartPageComponent> safe (this);
+        std::thread ([safe]()
         {
-            lastSetupText = text;
-            deviceLabel.setText (text, juce::dontSendNotification);
+            juce::Array<SoundCloudTrack> tracks;
+            bool fromCache = false;
+            if (! fetchSoundCloudTracks (tracks))
+            {
+                auto cacheFile = getSoundCloudCacheFile();
+                if (cacheFile.existsAsFile())
+                {
+                    tracks = parseSoundCloudTracks (cacheFile.loadFileAsString());
+                    fromCache = ! tracks.isEmpty();
+                }
+            }
+            loadSoundCloudArtwork (tracks);
+            juce::MessageManager::callAsync ([safe, tracks, fromCache]() mutable
+            {
+                if (auto* p = safe.getComponent())
+                    p->applyFeedTracks (std::move (tracks), fromCache);
+            });
+        }).detach();
+    }
+    void applyFeedTracks (juce::Array<SoundCloudTrack> tracks, bool fromCache)
+    {
+        feedFetching = false;
+        feedOffline = fromCache;
+        feedModel->tracks = std::move (tracks);
+        feedList.updateContent();
+        feedList.repaint();
+        updateFeedStatus();
+        resized();
+    }
+    void updateFeedStatus()
+    {
+        if (feedModel == nullptr) return;
+        if (feedModel->tracks.isEmpty())
+        {
+            feedStatusLabel.setVisible (true);
+            feedStatusLabel.setText (feedFetching ? "Loading" : "Offline", juce::dontSendNotification);
         }
-        juce::String v = "SimpleDAW v" + juce::JUCEApplication::getInstance()->getApplicationVersion();
-        if (v != lastVersionText)
+        else if (feedOffline)
         {
-            lastVersionText = v;
-            versionLabel.setText (v, juce::dontSendNotification);
+            feedStatusLabel.setVisible (true);
+            feedStatusLabel.setText ("Offline — cached", juce::dontSendNotification);
+        }
+        else
+        {
+            feedStatusLabel.setVisible (false);
         }
     }
 
-    juce::AudioDeviceManager& deviceManager;
+    juce::AudioDeviceManager& deviceManager; // kept for the ctor signature; audio config lives in Options now
     std::function<void()> onNewSong;
     std::function<void (const juce::File&, const juce::File&)> onOpenSong;
-    juce::Label logoLabel, newSubLabel, openSubLabel, recentLabel, setupLabel;
-    juce::Label profileLabel, profileSubLabel, deviceLabel, tipsLabel, tipsText;
+    StartPageButtonLookAndFeel filledLook, ghostLook;
+    juce::Label recentLabel, feedLabel;
     juce::Label recoveryLabel, versionLabel;
-    juce::TextButton newButton, openButton, configureButton;
-    juce::ListBox recentList;
+    juce::Label recentEmptyLabel, feedStatusLabel;
+    juce::TextButton newButton, openButton;
+    HoverListBox recentList, feedList;
+    FeedPanel feedPanel;
+    RefreshIconButton refreshButton;
+    std::unique_ptr<SoundCloudFeedModel> feedModel;
     juce::StringArray recents;
     std::vector<std::unique_ptr<RecoveryRow>> recoveryRows;
-    std::unique_ptr<AudioSettingsWindow> audioWindow;
-    juce::String lastSetupText, lastVersionText;
+    std::atomic<bool> feedFetching { false };
+    bool feedOffline = false;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (StartPageComponent)
 };
@@ -5754,7 +6319,7 @@ class SimpleDAWApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "SimpleDAW"; }
-    const juce::String getApplicationVersion() override { return "3.1.0"; }
+    const juce::String getApplicationVersion() override { return "3.2.0"; }
     bool moreThanOneInstanceAllowed() override { return true; }
 
     void initialise (const juce::String&) override
